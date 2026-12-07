@@ -177,16 +177,21 @@ async function bridgeSessionToolCalls(sessionId) {
   const decoded = runCli('zstd', ['-dc', logs[0]], { timeoutMs: 120_000 });
   if (decoded.exitCode !== 0) return { error: `zstd failed on ${logs[0]}: ${(decoded.stderr || '').trim()}` };
   const names = [];
+  const headers = [];
   for (const line of decoded.stdout.split('\n')) {
     if (!line.trim().startsWith('{')) continue;
     try {
       const parsed = JSON.parse(line);
       if (parsed.type === 'tool/call') names.push(String(parsed.data?.name ?? ''));
+      if (parsed.type === 'request/header') {
+        const tools = parsed.data?.header?.tools;
+        if (Array.isArray(tools)) headers.push(tools.map((tool) => String(tool?.name ?? '')));
+      }
     } catch {
       // A partial line at the tail is fine; the calls we care about are early.
     }
   }
-  return { log: logs[0], names };
+  return { log: logs[0], names, headers };
 }
 
 function loomAnswers(transcript) {
@@ -290,7 +295,7 @@ async function stage1() {
     'Do not call any other tool yourself. Reply only with the loom_exec result text.',
   ].join(' ');
   const task = [
-    `Create team "${TEAM}" with description "real loom e2e".`,
+    `Create team "${TEAM}" with description "real loom e2e" and member_backend "loom".`,
     'Add member "looper" with role "engineer".',
     `Create task with subject "Board task", description "Reply token ${TOKEN}" and assignee "looper".`,
     `Send message to "looper" with content: ${memberInstruction}`,
@@ -329,6 +334,11 @@ async function stage1() {
   await writeFile(path.join(baseDir, 'stage1-transcript.jsonl'), transcript, 'utf8');
   const loomerReport = captured.find((message) => message.from === 'looper' && String(message.content).includes(TOKEN));
   record('stage1: task t1 completed with the token', task1.status === 'completed' && task1.output === TOKEN, `attemptId=${task1.attemptId} output=${task1.output}`);
+  record(
+    'stage1: the team persisted member_backend=loom (explicit create argument)',
+    team.memberBackend === 'loom',
+    `memberBackend=${team.memberBackend ?? 'undefined'}`,
+  );
   record('stage1: member upgraded in place (loomSessionId recorded, id is the bridge session)', Boolean(member.loomSessionId) && member.id !== member.loomSessionId, `member.id=${member.id} loomSessionId=${member.loomSessionId}`);
   record('stage1: real loom turn ran (runs>=1, lastRun ok)', loomRecord.runs >= 1 && loomRecord.lastRun.status === 'ok', `runs=${loomRecord.runs} durationMs=${loomRecord.lastRun?.durationMs} exitCode=${loomRecord.lastRun?.exitCode}`);
   record('stage1: Loom session used the MCP board (claim/update/send_message in transcript)', transcript.includes('mcp__agent-teams__claim_task') && transcript.includes('mcp__agent-teams__update_task') && transcript.includes('mcp__agent-teams__send_message'), transcriptFile);
@@ -343,6 +353,14 @@ async function stage1() {
     'stage1: the bridge session called only loom_exec (board access went through the MCP bridge)',
     bridgeOnlyLoom,
     bridgeCalls.error ?? `${bridgeCalls.log}: ${bridgeCalls.names.join(', ')}`,
+  );
+  const bridgeHeaders = bridgeCalls.headers ?? [];
+  const headerToolsOnlyLoom = bridgeHeaders.length > 0
+    && bridgeHeaders.every(names => names.length === 1 && names[0] === 'loom_exec');
+  record(
+    'stage1: every bridge request header exposed only the loom_exec tool',
+    headerToolsOnlyLoom,
+    bridgeCalls.error ?? `${bridgeHeaders.length} header(s): ${bridgeHeaders.map(names => `[${names.join(', ')}]`).join(' ')}`,
   );
   return { team, member, loomRecord, task1, captainSessionId: team.captainSessionId, loomSessionId: member.loomSessionId, stage1Token: TOKEN, stage2Token: RECALL };
 }

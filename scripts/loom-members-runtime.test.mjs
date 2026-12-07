@@ -605,13 +605,10 @@ test('board guard: a Loom bridge session is refused by every member tool; the MC
   )
 })
 
-test('board guard: a DSH-backed member is untouched by the Loom guard', async t => {
+test('board guard: a DSH-backed member without a Loom session is untouched', async t => {
   const workspace = await makeWorkspace(t)
   const stateRoot = join(workspace, STATE_DIR)
-  const member = {
-    id: 'bridge-1', name: 'worker', role: 'engineer', joinedAt: 1, status: 'idle',
-    loomSessionId: '3f1c9d2e-0a1b-4c3d-9e8f-1234567890ab',
-  }
+  const member = { id: 'bridge-1', name: 'worker', role: 'engineer', joinedAt: 1, status: 'idle' }
   const team = { ...makeTeam(member), captainSessionId: 'captain-1', members: [member], memberBackend: 'dsh' }
   await createTeamDir(stateRoot, team)
   const bridge = fakeAgent('bridge-1', workspace)
@@ -621,6 +618,115 @@ test('board guard: a DSH-backed member is untouched by the Loom guard', async t 
     error => !/must act through loom_exec/.test(error.message),
     'dsh members keep their previous behavior',
   )
+})
+
+test('board guard: backend resolution matches isLoomBackend, not just team.memberBackend', async t => {
+  // Shape 1: the team has no memberBackend because it was created under
+  // plugin-level `memberBackend: loom`. A bare team check misses it.
+  const pluginWorkspace = await makeWorkspace(t)
+  const pluginRoot = join(pluginWorkspace, STATE_DIR)
+  const pluginMember = { id: 'bridge-1', name: 'worker', role: 'engineer', joinedAt: 1, status: 'idle' }
+  const pluginTeam = { ...makeTeam(pluginMember), captainSessionId: 'captain-1', members: [pluginMember], memberBackend: undefined }
+  await createTeamDir(pluginRoot, pluginTeam)
+  const pluginRuntime = installLoomRuntime({
+    stateDir: STATE_DIR,
+    memberBackend: 'loom',
+    executable: 'loom',
+    permissionMode: 'bypassPermissions',
+    turnTimeoutMs: 1_000,
+    maxResultChars: 4_000,
+  }, { warn() {} }, pluginWorkspace)
+  try {
+    const bridge = fakeAgent('bridge-1', pluginWorkspace)
+    const tools = mountTools(pluginWorkspace, new Map([['bridge-1', bridge]]))
+    const signal = new AbortController().signal
+    await assert.rejects(
+      tools.get('agent_teams_claim_task').execute({ task_id: 't1' }, { agent: bridge, signal }),
+      /Loom-backed member "worker" must act through loom_exec; board changes go through the MCP bridge/,
+      'a bridge member of a plugin-level Loom team is refused even without a team field',
+    )
+    await assert.rejects(
+      tools.get('agent_teams_claim_task').execute({ task_id: 't1' }, markBoardBridgeExec({ agent: bridge, signal })),
+      error => !/must act through loom_exec/.test(error.message),
+      'the MCP bridge path still passes for a plugin-level Loom team',
+    )
+  } finally {
+    pluginRuntime.dispose()
+  }
+
+  // Shape 2: an older team whose members already ran Loom only carries the
+  // member-level loomSessionId (the team field was never written).
+  const legacyWorkspace = await makeWorkspace(t)
+  const legacyRoot = join(legacyWorkspace, STATE_DIR)
+  const legacyMember = {
+    id: 'bridge-2', name: 'legacy', role: 'engineer', joinedAt: 1, status: 'idle',
+    loomSessionId: '3f1c9d2e-0a1b-4c3d-9e8f-1234567890ab',
+  }
+  const legacyTeam = { ...makeTeam(legacyMember), captainSessionId: 'captain-1', members: [legacyMember], memberBackend: undefined }
+  await createTeamDir(legacyRoot, legacyTeam)
+  const legacyBridge = fakeAgent('bridge-2', legacyWorkspace)
+  const legacyTools = mountTools(legacyWorkspace, new Map([['bridge-2', legacyBridge]]))
+  const legacySignal = new AbortController().signal
+  await assert.rejects(
+    legacyTools.get('agent_teams_claim_task').execute({ task_id: 't1' }, { agent: legacyBridge, signal: legacySignal }),
+    /Loom-backed member "legacy" must act through loom_exec; board changes go through the MCP bridge/,
+    'a member with a Loom session stays blocked when the team field is missing',
+  )
+  await assert.rejects(
+    legacyTools.get('agent_teams_claim_task').execute({ task_id: 't1' }, markBoardBridgeExec({ agent: legacyBridge, signal: legacySignal })),
+    error => !/must act through loom_exec/.test(error.message),
+    'the MCP bridge path passes for the legacy shape too',
+  )
+})
+
+test('create: member_backend and loom are persisted as the team contract', async t => {
+  const workspace = await makeWorkspace(t)
+  const captain = fakeAgent('captain-1', workspace)
+  const tools = mountTools(workspace, new Map([['captain-1', captain]]))
+  const created = await tools.get('agent_teams_create').execute({
+    name: 'loom-create',
+    description: 'persist the team-level Loom contract',
+    approval: 'automatic',
+    member_backend: 'loom',
+    loom: {
+      executable: 'loom',
+      permission_mode: 'bypassPermissions',
+      turn_timeout_ms: 9_000,
+      max_result_chars: 5_000,
+    },
+  }, { agent: captain, signal: new AbortController().signal })
+  const persisted = JSON.parse(await readFile(join(workspace, STATE_DIR, created.team_id, 'team.json'), 'utf8'))
+  assert.equal(persisted.memberBackend, 'loom', 'create persists the explicit member_backend')
+  assert.deepEqual(persisted.loom, {
+    executable: 'loom',
+    permissionMode: 'bypassPermissions',
+    turnTimeoutMs: 9_000,
+    maxResultChars: 5_000,
+  }, 'create persists the loom block with camelCase keys')
+  assert.equal(isLoomBackend(persisted), true, 'the persisted team resolves to the Loom backend')
+})
+
+test('edit_plan: the backend is fixed once a member has a live session', async t => {
+  const workspace = await makeWorkspace(t)
+  const stateRoot = join(workspace, STATE_DIR)
+  const member = { id: 'bridge-1', name: 'worker', role: 'engineer', joinedAt: 1, status: 'idle' }
+  const team = {
+    id: 'fixed-team', name: 'Fixed backend', captainSessionId: 'captain-1', createdAt: 1,
+    phase: 'running', members: [member], tasks: [], taskSeq: 0, memberBackend: 'loom',
+  }
+  await createTeamDir(stateRoot, team)
+  const captain = fakeAgent('captain-1', workspace)
+  const tools = mountTools(workspace, new Map([['captain-1', captain]]))
+  await assert.rejects(
+    tools.get('agent_teams_edit_plan').execute(
+      { operations: [], member_backend: 'dsh' },
+      { agent: captain, signal: new AbortController().signal },
+    ),
+    /member backend is fixed once members are running/,
+    'edit_plan refuses to move a running team to another backend',
+  )
+  const after = JSON.parse(await readFile(join(stateRoot, 'fixed-team', 'team.json'), 'utf8'))
+  assert.equal(after.memberBackend, 'loom', 'the refused edit does not change the persisted backend')
 })
 
 test('defaults: the Loom permission mode stays bypassPermissions unless overridden', async () => {
