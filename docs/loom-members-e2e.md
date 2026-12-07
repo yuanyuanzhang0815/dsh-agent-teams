@@ -1,6 +1,6 @@
 # Loom 成员后端 —— 真实 loom 端到端验证（t8）
 
-结论：**Loom 成员后端在本机真实环境端到端通过**。真实 `loom 2.0.53` 会话完成了一个团队成员任务的完整闭环：DSH 队长建队/派活 → 桥接会话把工作交给 `loom_exec` → Loom 会话通过 MCP 任务板 `claim_task`/`update_task`（in_progress→completed）/`send_message` 上报 → 队长收到带 `source_task_id`/`source_attempt_id` 的报告；跨宿主进程的消息投递、持久 Loom 会话续跑、真实 loom turn 的中断、重启后冷恢复各有一条真实证据。可重跑入口 `node scripts/loom-real-e2e.mjs` 一次运行 24/24 检查通过、退出码 0。
+结论：**Loom 成员后端在本机真实环境端到端通过**。真实 `loom 2.0.53` 会话完成了一个团队成员任务的完整闭环：DSH 队长建队/派活 → 桥接会话把工作交给 `loom_exec` → Loom 会话通过 MCP 任务板 `claim_task`/`update_task`（in_progress→completed）/`send_message` 上报 → 队长收到带 `source_task_id`/`source_attempt_id` 的报告；跨宿主进程的消息投递、持久 Loom 会话续跑、真实 loom turn 的中断、重启后冷恢复各有一条真实证据。可重跑入口 `node scripts/loom-real-e2e.mjs` 一次运行 26/26 检查通过、退出码 0（t11 复审后新增桥接会话日志与 MCP 配置不落仓库两项断言）。
 
 验证时间：2026-12-07（tag `20261207045008`，UTC）。证据目录：`/tmp/loom-e2e-final/`（`evidence.json` 为机器可读汇总）。
 
@@ -88,3 +88,14 @@ dsh headless --patch <work>/loom-e2e.patch.yml --json "<任务文本>"
 - 机器可读证据：`/tmp/loom-e2e-final/evidence.json`（含 24 条检查、阶段耗时、token、verdict）
 - 日志：`/tmp/loom-e2e-final/logs/`（stage1/2/4 headless 事件序列、stage3 后端日志，均已脱敏）
 - 设计约束：[docs/loom-members-ade-spike.md](loom-members-ade-spike.md)、[docs/loom-members-design.md](loom-members-design.md)
+
+## t11 复审追加（blocker 修复后）
+
+t10 审查发现的 blocker（桥接模型可以直接用宿主工具干完任务，`runs=0`）在 t11 修复后，本脚本新增两道防假通过断言：
+
+1. **桥接会话日志断言**：stage1 结束后读取成员 `member.id` 对应的 DSH 会话日志（`<DSH_HOME>/sessions/**/session-<id>/session.v4.jsonl.zstd`，`zstd -dc` 解码），断言所有 `tool/call` 的名字只有 `loom_exec`；找不到日志或 zstd 不可用都记为失败，不静默跳过。
+2. **凭据不落仓库**：断言团队目录 `loom/` 下不残留任何 `mcp*.json`（token 配置现在写到系统临时目录并在轮次结束删除）。
+
+服务端另有一道强制：Loom 成员的桥接会话 id 直接调用 `claim_task`/`update_task`/`send_message`/`status` 会被拒绝（`Loom-backed member ... must act through loom_exec`），由 `scripts/loom-members-runtime.test.mjs` 的 `board guard` 用例覆盖；MCP token 路径不受影响（`node scripts/loom-mcp-smoke.mjs` 覆盖）。
+
+本地重跑：`pnpm build && node scripts/loom-real-e2e.mjs`（需要已登录 loom、选中 ADE，且不并发跑其他 loom 任务）。

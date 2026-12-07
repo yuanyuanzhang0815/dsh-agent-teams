@@ -101,7 +101,9 @@
 - 桥接会话负责这一轮的消息转述与结果回帖，不自己完成业务工作；每个成员回合会多一次轻量的桥接模型调用。
 - Loom 会话用 `--resume <uuid>` 续聊，宿主重启、插件重载后仍能接上；session id 持久化在团队状态目录的 `loom/` 下。
 - Loom 侧通过内置 MCP 服务操作团队任务板：`claim_task`、`update_task`、`send_message`、`status`，与 DSH 工具共用同一套身份、attempt_id 与锁。token 按成员每轮签发、默认 6 小时过期，磁盘上只存 SHA-256。
-- Loom 成员的工具被收窄为 `loom_exec`；其它 DSH 工具不可直接调用，团队操作走任务板。
+- Loom 成员的桥接会话只应以 `loom_exec` 执行；团队操作走 Loom 侧的任务板 MCP 工具（`claim_task` 等）。DSH 0.2.2 的 activation 路径会丢弃 `toolFilter`，因此插件在工具层强制：桥接会话 id 直接调用 `claim_task`/`update_task`/`send_message`/`status` 会被拒绝（`Loom-backed member ... must act through loom_exec`），只有 MCP board token 路径放行；t7 有对应单测、t8 会解析桥接会话日志断言只有 `loom_exec`。
+- MCP 配置（含短期 token）写到系统临时目录 `agent-teams-mcp/`，轮次结束即删除，不落仓库；token 在磁盘上只存 SHA-256。
+- 恢复：桥接会话重建时写 `bridge_respawned` 标记；工作区搬迁会导致 Loom 会话重建并通知 captain（旧/新 session id 都写进通知）。
 
 ### 配置
 

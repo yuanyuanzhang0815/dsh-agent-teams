@@ -201,7 +201,7 @@ dsh plugin --profile web add github:NanmiCoder/dsh-agent-teams
 
 `slashCommand: false` 可关闭确定性的 `/agent-teams` 激活面（slash 命令与手势边界），仅保留自然语言触发。
 
-`memberBackend: loom` 开启可选的 Loom 成员后端：成员仍保留同一个可续聊的 DSH 桥接会话（消息、中断、会话页不变），但真实回合跑在本机 `loom` CLI 的持久会话里，按 session id 续聊。Loom 成员只保留 `loom_exec` 与任务板 MCP 工具（`claim_task`、`update_task`、`send_message`、`status`），任务、attempt 与消息规则与普通成员一致。默认关闭，需要已登录的 `loom`、同一时刻只支持一个 ADE、只影响切换后新加入的成员，且默认 `permissionMode: bypassPermissions` 以支持无人值守回合。详见[使用指南 → Loom 成员后端](./docs/usage.md#loom-成员后端可选)。
+`memberBackend: loom` 开启可选的 Loom 成员后端：成员仍保留同一个可续聊的 DSH 桥接会话（消息、中断、会话页不变），但真实回合跑在本机 `loom` CLI 的持久会话里，按 session id 续聊。桥接会话只应调用 `loom_exec`；Loom 侧用任务板 MCP 工具（`claim_task`、`update_task`、`send_message`、`status`），任务、attempt 与消息规则与普通成员一致。DSH 0.2.2 的 activation 路径会丢弃 `toolFilter`，插件因此在工具层拒绝桥接会话直调任务板（MCP token 路径放行）。默认关闭，需要已登录的 `loom`、同一时刻只支持一个 ADE、只影响切换后新加入的成员，且默认 `permissionMode: bypassPermissions` 以支持无人值守回合。详见[使用指南 → Loom 成员后端](./docs/usage.md#loom-成员后端可选)。
 
 ## 使用边界
 
