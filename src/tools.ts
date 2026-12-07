@@ -1,4 +1,5 @@
 import { drainMemberChildren } from './harness-compat.ts'
+import { isLoomBackend } from './loom/backend.ts'
 import { isBoardBridgeExec } from './loom/bridge-exec.ts'
 /**
  * The `agent_teams_*` model-facing tools.
@@ -177,9 +178,14 @@ export interface AgentTeamsRuntime {
  */
 function assertBoardToolAllowed(exec: ToolRunContext, team: TeamState, caller: Agent): void {
   if (isBoardBridgeExec(exec)) return
-  if (team.memberBackend !== 'loom') return
   const member = team.members.find(candidate => candidate.id === caller.id && candidate.status !== 'removed')
-  if (member === undefined || member.loomSessionId === undefined) return
+  if (member === undefined) return
+  // Resolve the backend exactly like the runtime does. A bare
+  // `team.memberBackend === 'loom'` misses both supported shapes: a team created
+  // under plugin-level `memberBackend: loom` has no team field, and an older
+  // team whose members already ran Loom only carries `loomSessionId`. A member
+  // with a Loom session is Loom-backed even if the team field says `dsh`.
+  if (member.loomSessionId === undefined && !isLoomBackend(team)) return
   throw new Error(
     `Loom-backed member "${member.name}" must act through loom_exec; board changes go through the MCP bridge`,
   )
