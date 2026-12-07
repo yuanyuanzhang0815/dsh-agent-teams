@@ -6,14 +6,14 @@
 
 ## 状态
 
-基线验证完成（2026-12-07），尚未开始 Loom 后端实现。
+实现、测试与真机验证完成（2026-12-07），t9 集成收尾中：分支 `feat/loom-members` 已包含运行时适配器、MCP 桥、Web 面板、测试套件、真机 e2e 与三轮修复；剩余动作是提交 `lib/` 重建产物、跑全量 `pnpm verify`、推送 fork。历史阶段记录（基线 / t2 spike / t3 设计 / t4 运行时 / t5 MCP 桥 / t6 Web / t7 测试 / t8 真机 e2e / t11+t13 修复）见各自提交与 `docs/loom-members-design.md`、`docs/loom-members-e2e.md`。
 
 - 克隆路径：`/Users/yuanyuanzhang/Desktop/CLAUDE/dsh-agent-teams-loom`
 - 分支：`feat/loom-members`（从 `main` 创建）
 - `main` commit：`354129c229e5b0a1690112512e2526a739953d93`（Merge PR #375 `release/v0.1.32`，`origin/main` 同 sha）
 - remotes：`origin` = fork `yuanyuanzhang0815/dsh-agent-teams`，`upstream` = `NanmiCoder/dsh-agent-teams`
 - 基线全部通过：`pnpm install --frozen-lockfile`、`pnpm typecheck`、`pnpm build`、`pnpm verify:web-routes`、`pnpm verify:team-console`、`node --test scripts/team-console-state.test.mjs`
-- 工作区当前仍有 `pnpm build` 生成的两处未提交改动：`lib/client.js` 与 `lib/git-artifact-stamp.json`（见「关键事实」第 5 条）
+- 构建产物：`pnpm build` 重生成的 `lib/**`（含 `lib/loom/`、`lib/types/loom/`）在本分支单独提交；产物跨机器不可复现（见「关键事实」第 5 条）
 
 ## 版本与耗时
 
@@ -101,12 +101,14 @@
 | `docs/developing-dsh-plugins.md`（604 行）、`docs/verification-guide.md`（276 行）、`docs/usage.md`（169 行） | 插件开发、验证口径与使用说明 |
 | `lib/` | 已提交的构建产物（`pnpm build` 生成） |
 
-## 待办
+## 交付产物与依赖决策（t9）
 
-- [ ] 设计票：确定 Loom 后端接缝（成员生命周期分支 vs 新 subagent provider）、桥接 DSH 会话与 loom 会话的映射、MCP 任务板工具契约、重启/失败恢复。
-- [ ] loom 探活：登录态、工作区、模型路由（默认路由 `Prompt is too long` 时切 `kimi-k3`）、最小任务端到端。
-- [ ] 实现假 loom 测试替身与单测，覆盖续聊、消息、中断、任务板操作与恢复。
-- [ ] 实现 Loom 成员后端并保留现有成员行为（`spawn` / `fork` 不回归）。
-- [ ] 跑通构建、单测与真实 loom 端到端；记录命令、退出码与关键输出。
-- [ ] 决定构建产物提交策略（`lib/client.js` 的 CSS 哈希/路径差异），只提交必要的生成文件。
-- [ ] 推送 `feat/loom-members` 到 fork，不开 PR。
+1. **构建产物策略**：源码提交与 `lib/` 重建产物分开提交。产物提交包含 `lib/loom/`、`lib/types/loom/` 以及被源码改动波及的 15 个 `lib/*` 文件（`lib/client.js`、`lib/client.js.map`、`lib/client/ActivityPanel.js`、`lib/client/locales.js`、`lib/git-artifact-stamp.json`、`lib/harness-compat.js`、`lib/index.js`、`lib/members.js`、`lib/snapshot.js`、`lib/tools.js`、`lib/types/client/activity-monitor.d.ts`、`lib/types/client/locales.d.ts`、`lib/types/index.d.ts`、`lib/types/snapshot.d.ts`、`lib/types/types.d.ts`）。
+2. **产物不可跨机器复现**：`lib/client.js` 内含本机源码绝对路径（`/Users/yuanyuanzhang/...`）与 CSS Modules 哈希，`lib/git-artifact-stamp.json` 记录当次输出哈希。README_ZH 要求源码维护者改源码后重跑 `pnpm build` 并更新已提交产物，因此本分支按仓库约定提交这些差异；换机器重建会产生不同字节，属于已知限制，不要据此判回归。
+3. **devDependencies 不升级**：`package.json` / `pnpm-lock.yaml` 保持 `@deepseek-ai/dsh*@0.2.1-rc.2`（构建与类型检查基准），真实运行验证针对本机 `0.2.2-rc.5`。因此本分支不升级依赖、不改 lockfile；宿主 API 差异由 `src/harness-compat.ts` 与工具层兜底（见设计文档 §1.1）。
+4. **已知限制与未验证项**：
+   - 桥接模型不保证每轮都调 `loom_exec`（可自答）；判定真实执行必须看 `runs`/`lastRun`/transcript，e2e 以桥接会话日志 `request/header` 与 `tool/call` 双重断言。
+   - 0.2.2 的 managed-activation 路径无法在 `startActivation` 上直接传 toolFilter；工具层服务端拒绝（`assertBoardToolAllowed`）是硬边界，`restrict` 为第二道防线。
+   - 单轮降级开关未实现（文档标注为未验证）；并发 `--resume` 未压测；Windows/Linux 共享登录与 killpg 差异未验证；崩溃 SIGKILL 孤儿清理只做了启动兜底清理，未真机复现。
+   - 跨 ADE 并行不可行（t2 结论）；成员后端假设单 ADE。
+5. **门禁**：全量 `pnpm verify` 见下节命令记录；真机 e2e（`node scripts/loom-real-e2e.mjs`）需要 loom 凭证，不作为 CI 门。
