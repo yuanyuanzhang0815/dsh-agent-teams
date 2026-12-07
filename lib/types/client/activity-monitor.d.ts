@@ -15,6 +15,10 @@ export interface ActivityMember {
     readonly total: number;
     readonly currentTask: string;
     readonly unread: number;
+    /** Member execution backend projected from team state. */
+    readonly backend?: 'dsh' | 'loom';
+    /** Loom session behind the DSH bridge session (loom backend only). */
+    readonly loomSessionId?: string;
 }
 /** One task row of a host snapshot. */
 export interface ActivityTask {
@@ -58,6 +62,10 @@ export interface ActivityTeam {
     readonly tasks: readonly ActivityTask[];
     readonly messageCount: number;
     readonly captainInbox: readonly ActivityMessage[];
+    /** Team-wide member backend (`dsh` unless the team opted into Loom). */
+    readonly memberBackend?: 'dsh' | 'loom';
+    /** Loom model hint used for real work when the backend is loom. */
+    readonly loomModel?: string;
 }
 /** A successfully-created conversation card that currently needs updates. */
 export interface ActivityMonitorTarget {

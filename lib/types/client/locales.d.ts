@@ -79,6 +79,13 @@ export declare const zh: {
     'member.status.settled': string;
     'member.status.discarded': string;
     'member.status.stopped': string;
+    'member.backend.loom': string;
+    'member.backend.loomDetail': string;
+    'member.backend.noSession': string;
+    'member.backend.adeRoute': string;
+    'member.backend.unknownRoute': string;
+    'team.backend.loom': string;
+    'team.backend.loomTitle': string;
     'task.assignee.unclaimed': string;
     'task.summary.waitingBreakdown': string;
     'task.summary.staged': string;
@@ -330,6 +337,13 @@ export declare const en: {
     'member.status.settled': string;
     'member.status.discarded': string;
     'member.status.stopped': string;
+    'member.backend.loom': string;
+    'member.backend.loomDetail': string;
+    'member.backend.noSession': string;
+    'member.backend.adeRoute': string;
+    'member.backend.unknownRoute': string;
+    'team.backend.loom': string;
+    'team.backend.loomTitle': string;
     'task.assignee.unclaimed': string;
     'task.summary.waitingBreakdown': string;
     'task.summary.staged': string;
