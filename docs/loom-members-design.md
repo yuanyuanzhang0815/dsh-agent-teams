@@ -13,7 +13,7 @@
 | 3 | 执行通道 | 桥接会话以 `loom_exec` 为唯一执行通道，由桥接模型每轮调用；工具内 `loom exec --resume` 跑持久会话；DSH 会话页看到 tool call + 最终结果 |
 | 4 | MCP 桥 | 自有 stdio shim（零依赖 JSON-RPC）+ 插件进程内 127.0.0.1 HTTP RPC；per-member Bearer token；四个成员工具，attempt_id 语义不变 |
 | 5 | 恢复 | 中断 = killpg（S3）；插件重启 = 杀孤儿 + loom session 落地文件保留 + 下一条消息 `--resume` 续跑；不允许静默新建会话 |
-| 6 | 配置 | 团队级 `memberBackend: 'dsh'|'loom'` + `loom` 块；profile 可给默认值；默认 `dsh`；成员运行后不可切换 |
+| 6 | 配置 | 团队级 `memberBackend: 'dsh'|'loom'` + `loom` 块（create/edit_plan 写入）；插件级只给默认值；profile 级留给后续；默认 `dsh`；成员运行后不可切换 |
 | 7 | 失败 | 预置降级阶梯（模型→单轮→隔离复现→failed 上报），禁止用降级掩盖真实 loom 失败 |
 | 8 | 证据 | 续跑（S1）、stream-json（S2）、killpg（S3）、stdio MCP（S4）均成立；**接缝 spike 未覆盖的只有宿主侧 `loom_exec` 合规与 MCP 协议细节**，用 t4-G1 / t5-G2 两道真机门兜底 |
 
@@ -204,7 +204,7 @@ loom: {
 }
 ```
 
-- 团队级：`TeamState.memberBackend?: 'dsh' | 'loom'` 与 `TeamState.loom?: {...}`（`src/types.ts:358`），创建时由 `agent_teams_create` 可选参数写入；profile 团队模板可给默认值（`src/profiles.ts` 现有 profile 字段解析旁扩展）；解析顺序：团队显式 > profile 快照 > 插件配置 > `dsh`。
+- 团队级：`TeamState.memberBackend?: 'dsh' | 'loom'` 与 `TeamState.loom?: {...}`（`src/types.ts:358`），创建时由 `agent_teams_create` 可选参数写入，staged 期间可用 `agent_teams_edit_plan` 覆盖；解析顺序：团队显式 > 插件配置 > `dsh`。profile 快照不承载 `memberBackend`/`loom`——本次只实现团队级与插件级，profile 级默认留给后续（不要按现有 profile 字段过度承诺）。
 - **运行中不可切换**：任何成员 `id !== ''` 后修改 `memberBackend` 直接报错 `member backend is fixed once members are running`；切换需新建团队。
 - 默认关闭：`memberBackend !== 'loom'` 时 `spawnMember` 走原路径，`src/tool-policies.ts`/`state.ts` 不写新文件；t7/t8 必须包含 `spawn` 与 `fork` 回归。
 

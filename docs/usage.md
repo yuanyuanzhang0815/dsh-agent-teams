@@ -117,7 +117,7 @@ loom:
   maxResultChars: 60000
 ```
 
-这是插件级配置（`cordis.patch.yml` 或 profile overlay）。同一挂载下**此后新加入的成员**使用 Loom；已有成员保持原样，运行中不能逐成员切换。切回 DSH 需要把配置改回 `dsh`（或新起一个挂载/团队）。
+这是插件级默认（`cordis.patch.yml` 或 profile overlay）。团队可用 `agent_teams_create` 的 `member_backend` 与 `loom` 覆盖，staged 期间可用 `agent_teams_edit_plan` 修改，结果写进 `team.json` 并以团队显式值为准（解析顺序：团队显式 > 插件级 > `dsh`）。profile 快照不提供后端默认（留给后续）。同一挂载下**此后新加入的成员**使用 Loom；已有成员保持原样，运行中不能逐成员切换。切回 DSH 需要把配置改回 `dsh`（或新起一个挂载/团队）。
 
 `permissionMode` 默认 `bypassPermissions`：Loom 成员在无人值守下跑长任务，不能停下来等审批。这等于把该 ADE 的默认权限交给成员，只在你能接受该风险的机器和工作区开启。
 
