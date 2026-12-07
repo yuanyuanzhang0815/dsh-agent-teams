@@ -94,6 +94,63 @@
 
 最终优先级为：成员显式 `provider` + `model` / `model` → `memberModel` → 队长当前路由。成员沿用队长当前 provider/model 时继承队长的思考强度；provider 或 model 任一改变时自动使用目标模型的默认档。显式 `reasoning_effort`（目标模型支持的档位 id，或 `"default"`）优先，并在目标 provider/model 上创建前校验；不兼容时成员创建会明确失败。最终生效的 provider/model/思考强度会写入 `team.json`，供状态查询和成员冷恢复使用。
 
+## Loom 成员后端（可选）
+
+默认关闭（`memberBackend: dsh`）。开启后每个成员仍然是 DSH 里一个可续聊子会话——会话页、消息、中断、「打开成员会话」、`/agent-teams` 返回按钮都照旧——但真实工作在**本机 `loom` CLI 的持久会话**里执行：
+
+- 桥接会话负责这一轮的消息转述与结果回帖，不自己完成业务工作；每个成员回合会多一次轻量的桥接模型调用。
+- Loom 会话用 `--resume <uuid>` 续聊，宿主重启、插件重载后仍能接上；session id 持久化在团队状态目录的 `loom/` 下。
+- Loom 侧通过内置 MCP 服务操作团队任务板：`claim_task`、`update_task`、`send_message`、`status`，与 DSH 工具共用同一套身份、attempt_id 与锁。token 按成员每轮签发、默认 6 小时过期，磁盘上只存 SHA-256。
+- Loom 成员的工具被收窄为 `loom_exec`；其它 DSH 工具不可直接调用，团队操作走任务板。
+
+### 配置
+
+```yaml
+memberBackend: loom
+loom:
+  executable: loom          # `loom` 可执行文件路径或 PATH 名
+  model: kimi-k3            # 可选；留空沿用 ADE 当前路由
+  permissionMode: bypassPermissions
+  turnTimeoutMs: 1800000
+  maxResultChars: 60000
+```
+
+这是插件级配置（`cordis.patch.yml` 或 profile overlay）。同一挂载下**此后新加入的成员**使用 Loom；已有成员保持原样，运行中不能逐成员切换。切回 DSH 需要把配置改回 `dsh`（或新起一个挂载/团队）。
+
+`permissionMode` 默认 `bypassPermissions`：Loom 成员在无人值守下跑长任务，不能停下来等审批。这等于把该 ADE 的默认权限交给成员，只在你能接受该风险的机器和工作区开启。
+
+### 与 DSH 成员的差异
+
+| | DSH 成员 | Loom 成员 |
+| --- | --- | --- |
+| 执行体 | DSH 子会话直接跑模型 | 本机 `loom` CLI 持久会话 |
+| DSH 会话 | 就是执行体 | 桥接：展示、续聊、中断 |
+| 工具 | 按成员 tool policy | 仅 `loom_exec` + MCP 任务板 |
+| 多轮上下文 | DSH 会话 | Loom session（`--resume`） |
+| 模型路由 | 成员 provider/model | ADE 路由 + 可选 `loom.model` |
+| 并发 | 受 DSH 调度 | 单 ADE 串行排队 |
+
+### 面板
+
+团队面板给 Loom 团队和 Loom 成员打 `Loom` 徽标；悬停可看 Loom 会话 id、执行模型与桥接模型。徽标与 session id 来自团队状态，不是从模型名推断。成员行的「打开成员会话」仍打开 DSH 桥接会话。
+
+### 依赖与限制
+
+- 本机需已安装 `loom` 并完成登录；Loom 会话按工作目录存储（`~/.loom/projects/...`）。
+- 同一时刻只支持一个 ADE：多个 Loom 成员/团队会串行排队，不会并行跑在不同 ADE 上。
+- 中断先结束 Loom 进程组，再中断桥接回合；宿主崩溃遗留的 Loom 进程组会在下次启动时清理。
+- 团队状态目录只存 session id 和每轮事件日志，不复制 Loom 的对话内容。
+
+### 故障排查
+
+| 现象 | 可能原因 | 处理 |
+| --- | --- | --- |
+| 回合报未登录 / 401 | `loom` 未登录或登录过期 | 终端直接跑一次 `loom` 确认登录后重试 |
+| `No conversation found with session ID` | Loom 会话文件被清理 | 自动以新会话继续，团队状态会更新 session id；历史上下文丢失 |
+| 回合超时 | `turnTimeoutMs` 内未结束 | 调大 `loom.turnTimeoutMs`，检查 ADE 模型路由 |
+| 任务板调用 401/403 | token 过期或成员不匹配 | 下一轮自动重签；持续失败看宿主日志 |
+| 重启后成员 idle 且无输出 | 桥接会话待唤醒 | 给成员发一条消息继续；孤儿 Loom 进程会在启动时清理 |
+
 ## 使用协议
 
 插件提示段会指导模型按两阶段协议执行：继续已有团队，按需通过 `agent_teams_status` 确认状态 → 无团队时创建 staged 团队 → 写入可编辑成员占位 → 拆任务并声明依赖 → 等待用户审查 → **Approve & Run** 后原子创建成员并启动调度 → 队长监控/引导 → 汇报后 `agent_teams_delete`。staged 阶段没有子会话、不会领取任务。只有用户明确要求跳过审查时才使用 `approval: automatic`。成员之间可以直接互发消息，无需队长中转。驻留成员在中断或正常结束一轮后若仍持有 `claimed/in_progress` 任务，该 attempt 会停驻；只有显式重试/转派/接管才会撤销它。本进程已经观察过的停驻 attempt 在 Harness 回收其 AgentHandle 后仍保持原 attempt，Captain 轮询 `agent_teams_status` 不会因此重铸。只有冷启动或从未被本进程观察过的开放任务，才会自动恢复一次；恢复投递失败会回到原来的 capability，而不会变成可无限重派的 `pending`。

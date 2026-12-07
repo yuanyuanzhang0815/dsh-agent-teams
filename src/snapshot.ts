@@ -39,6 +39,15 @@ export interface TeamActivityMember {
   readonly total: number
   readonly currentTask: string
   readonly unread: number
+  /**
+   * Execution backend this member runs on. `dsh` spawns the member as a DSH
+   * subagent; `loom` keeps the same DSH bridge session while the real work
+   * runs in a persistent loom-cli session. Projected from team state so the
+   * panel never guesses from model names.
+   */
+  readonly backend: 'dsh' | 'loom'
+  /** Loom session behind the bridge session; loom backend only. */
+  readonly loomSessionId?: string
 }
 
 /** One task row of the activity snapshot. */
@@ -84,6 +93,10 @@ export interface TeamActivitySnapshot {
   readonly tasks: readonly TeamActivityTask[]
   readonly messageCount: number
   readonly captainInbox: readonly TeamActivityMessage[]
+  /** Team-wide member backend, so a staged or empty roster still renders it. */
+  readonly memberBackend: 'dsh' | 'loom'
+  /** Loom model hint of this team, when it uses the loom backend. */
+  readonly loomModel?: string
   /** Present when the snapshot could audit the workspace bytes. */
   readonly loopState?: string
   readonly deliverable?: boolean
@@ -158,6 +171,13 @@ export async function assembleTeamSnapshot(
       unreadByMember.set(member.name, 0)
     }
   }
+  // Team state is the single source: an explicit backend wins, and a member
+  // that already owns a Loom session proves the team runs on Loom even when an
+  // older record predates the field.
+  const memberBackend: 'dsh' | 'loom' = state.memberBackend === 'loom'
+    || roster.some((member) => member.loomSessionId !== undefined)
+    ? 'loom'
+    : 'dsh'
   const members: TeamActivityMember[] = roster.map((member) => {
     const owned = tasks.filter((task) => task.assignee === member.name)
     const done = owned.filter((task) => task.status === 'completed').length
@@ -185,6 +205,10 @@ export async function assembleTeamSnapshot(
       total: owned.length,
       currentTask: currentTaskOf(member.name, tasks),
       unread: unreadByMember.get(member.name) ?? 0,
+      // Per-member truth: the row only claims Loom once the member actually
+      // owns a Loom session, so a staged roster cannot mislabel DSH members.
+      backend: member.loomSessionId === undefined ? 'dsh' : 'loom',
+      ...member.loomSessionId !== undefined ? { loomSessionId: member.loomSessionId } : {},
     }
   })
   const captainInbox = await readUnreadMailbox(stateRoot, state.id, CAPTAIN_KEY)
@@ -216,6 +240,10 @@ export async function assembleTeamSnapshot(
       delivery: { ok: deliveryCheck.ok, blockers: [...deliveryCheck.blockers], warnings: [...deliveryCheck.warnings] },
     },
     members,
+    memberBackend,
+    ...memberBackend === 'loom' && state.loom?.model !== undefined && state.loom.model !== ''
+      ? { loomModel: state.loom.model }
+      : {},
     tasks: tasks.map((task) => ({
       id: task.id,
       subject: task.subject,

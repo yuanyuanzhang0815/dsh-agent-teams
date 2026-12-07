@@ -183,6 +183,7 @@ Defaults work without extra setup. A trusted profile can override member behavio
 - id: agent-teams
   config:
     stateDir: .agent-teams
+    memberBackend: dsh
     memberProvider: spawn
     memberModel: deepseek-v4
     memberMaxDepth: 0
@@ -210,6 +211,8 @@ This is model tool visibility and invocation policy for global tools, not an OS 
 `memberProvider` is the sub-agent runtime backend (`spawn` / `fork`), not an LLM provider. Cross-LLM-provider routing uses the optional `provider` + `model` fields of `agent_teams_add_member`; `memberModel` is only a model default for all members. A member on the captain's current provider/model inherits the captain's reasoning effort, while a changed provider or model automatically uses the target model's default. To request a particular effort, pass the optional `reasoning_effort` field — one of the target model's supported effort ids, or `"default"` to force the model's own default.
 
 `slashCommand: false` disables the deterministic `/agent-teams` activation surfaces (slash command and gesture boundary), leaving the natural-language trigger as the only entry point.
+
+`memberBackend: loom` switches members to the optional Loom backend: each member keeps the same continuable DSH bridge session for messages, interruption and the session page, while the real turn runs in a persistent local `loom` CLI session resumed by id. Loom members get only `loom_exec` plus the team-board MCP tools (`claim_task`, `update_task`, `send_message`, `status`), so tasks, attempts and messaging keep the same rules. It is off by default, requires a logged-in `loom` and a single ADE at a time, only affects members spawned after the switch, and defaults to `permissionMode: bypassPermissions` for unattended turns. See [Usage → Loom member backend](./docs/usage.md#loom-成员后端可选).
 
 ## Boundaries
 

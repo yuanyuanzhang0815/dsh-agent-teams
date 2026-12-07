@@ -19,3 +19,13 @@
         stateDir: .agent-teams
         # Provider used to spawn member subagents ('spawn' or 'fork').
         memberProvider: spawn
+        # Optional Loom member backend: run each member's real turn in a
+        # persistent local `loom` CLI session behind its DSH bridge session.
+        # Requires a logged-in `loom`, one ADE at a time, and accepts the
+        # unattended `bypassPermissions` mode documented in docs/usage.md.
+        # memberBackend: loom
+        # loom:
+        #   executable: loom
+        #   model: kimi-k3
+        #   permissionMode: bypassPermissions
+        #   turnTimeoutMs: 1800000

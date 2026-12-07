@@ -170,6 +170,7 @@ dsh plugin --profile web add github:NanmiCoder/dsh-agent-teams
 - id: agent-teams
   config:
     stateDir: .agent-teams
+    memberBackend: dsh
     memberProvider: spawn
     memberModel: deepseek-v4
     memberMaxDepth: 0
@@ -199,6 +200,8 @@ dsh plugin --profile web add github:NanmiCoder/dsh-agent-teams
 这里的 `memberProvider` 指子 Agent 的运行后端（`spawn` / `fork`），不是 LLM provider。跨 LLM provider 由 `agent_teams_add_member` 的可选 `provider` + `model` 参数表达；`memberModel` 只是所有成员的模型默认覆盖。成员沿用队长当前 provider/model 时会继承队长的思考强度；provider 或 model 任一改变时会自动使用目标模型的默认档。需要指定特定强度时，可传入可选的 `reasoning_effort` 参数（目标模型支持的档位 id，或 `"default"` 表示强制使用模型自身默认档）。
 
 `slashCommand: false` 可关闭确定性的 `/agent-teams` 激活面（slash 命令与手势边界），仅保留自然语言触发。
+
+`memberBackend: loom` 开启可选的 Loom 成员后端：成员仍保留同一个可续聊的 DSH 桥接会话（消息、中断、会话页不变），但真实回合跑在本机 `loom` CLI 的持久会话里，按 session id 续聊。Loom 成员只保留 `loom_exec` 与任务板 MCP 工具（`claim_task`、`update_task`、`send_message`、`status`），任务、attempt 与消息规则与普通成员一致。默认关闭，需要已登录的 `loom`、同一时刻只支持一个 ADE、只影响切换后新加入的成员，且默认 `permissionMode: bypassPermissions` 以支持无人值守回合。详见[使用指南 → Loom 成员后端](./docs/usage.md#loom-成员后端可选)。
 
 ## 使用边界
 

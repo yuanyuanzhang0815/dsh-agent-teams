@@ -604,9 +604,16 @@ export function TeamSection({ team, modelDirectory, onContinuePlanning, onDiscar
   }
   return (
     <>
-      <section className={css.team} data-team-id={team.teamId} data-workspace-team={workspace || undefined}>
+      <section className={css.team} data-team-id={team.teamId} data-team-backend={team.memberBackend === 'loom' ? 'loom' : undefined} data-workspace-team={workspace || undefined}>
         <header className={css.teamHead}>
-          <span className={css.teamName} title={team.name}>{team.name}</span>
+          <span className={css.teamIdentity}>
+            <span className={css.teamName} title={team.name}>{team.name}</span>
+            {team.memberBackend === 'loom' && (
+              <span className={css.memberBackend} data-team-backend="loom" title={t('team.backend.loomTitle')}>
+                {t('team.backend.loom')}
+              </span>
+            )}
+          </span>
           {historic && <span className={css.historicPill}>{t(discarded ? 'team.discarded' : 'team.ended')}</span>}
           {stopped && <span className={css.historicPill}>{t('team.stopped')}</span>}
           <span className={css.teamStats}>
@@ -705,6 +712,14 @@ export function TeamSection({ team, modelDirectory, onContinuePlanning, onDiscar
                 {visibleMembers.map((member) => {
                   const owned = team.tasks.filter((task) => task.assignee === member.name)
                   const memberModel = memberRouteLabel(member)
+                  const loomSession = member.backend === 'loom' ? member.loomSessionId ?? '' : ''
+                  const loomDetail = member.backend !== 'loom'
+                    ? ''
+                    : t('member.backend.loomDetail', {
+                        session: loomSession === '' ? t('member.backend.noSession') : loomSession,
+                        model: team.loomModel ?? t('member.backend.adeRoute'),
+                        bridge: memberModel === '' ? t('member.backend.unknownRoute') : memberModel,
+                      })
                   return (
               <div key={member.id || member.name} className={css.memberBlock} data-activity={member.activity} data-selected-member={workspace && selectedAssignee === member.name || undefined}>
                 <span className={css.memberBranch} aria-hidden><span /></span>
@@ -712,6 +727,7 @@ export function TeamSection({ team, modelDirectory, onContinuePlanning, onDiscar
                   type="button"
                   className={css.memberRow}
                   data-activity={member.activity}
+                  title={loomDetail === '' ? undefined : loomDetail}
                   onClick={() => {
                     if (member.id !== '') {
                       onNavigate(team.captainSessionId as SessionId, member.id as SessionId)
@@ -736,6 +752,19 @@ export function TeamSection({ team, modelDirectory, onContinuePlanning, onDiscar
                       {memberModel !== '' && (
                         <span className={css.memberModel} role="img" data-member-model={memberModel} title={memberModel} aria-label={memberModel}>
                           {compactModelLabel(memberModel)}
+                        </span>
+                      )}
+                      {member.backend === 'loom' && (
+                        <span
+                          className={css.memberBackend}
+                          role="note"
+                          data-member-backend="loom"
+                          data-loom-session={loomSession === '' ? undefined : loomSession}
+                          title={loomDetail}
+                          aria-label={loomDetail}
+                        >
+                          {t('member.backend.loom')}
+                          {loomSession !== '' && <span className={css.memberLoomSession}> · {loomSession.slice(0, 8)}</span>}
                         </span>
                       )}
                       <span className={css.memberState} data-activity={member.activity}>
