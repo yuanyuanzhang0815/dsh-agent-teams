@@ -142,7 +142,7 @@ test('Loom MCP board bridge: stdio + loopback HTTP, no Loom login', async t => {
   const alphaToken = await board.issueToken({ teamId: team.id, member: 'alpha', bridgeSessionId: 'bridge-alpha', teamDir: stateRoot })
   const betaToken = await board.issueToken({ teamId: team.id, member: 'beta', bridgeSessionId: 'bridge-beta', teamDir: stateRoot })
   const configPath = await writeLoomMcpConfig({
-    teamDir: stateRoot, member: 'alpha', boardUrl: board.url, token: alphaToken.token, teamId: team.id, bridgeScript: BRIDGE,
+    member: 'alpha', boardUrl: board.url, token: alphaToken.token, teamId: team.id, bridgeScript: BRIDGE, runId: 'run-bridge-test',
   })
 
   /** Bridge env for one member identity. */
@@ -170,8 +170,9 @@ test('Loom MCP board bridge: stdio + loopback HTTP, no Loom login', async t => {
     assert.match(board.url, /^http:\/\/127\.0\.0\.1:\d+\/rpc$/, `unexpected board url ${board.url}`)
   })
 
-  await t.test('the MCP config lives outside the repository with mode 0600 and carries the token', async () => {
-    assert.equal(configPath.startsWith(workspace), true, `${configPath} must stay under the temp workspace`)
+  await t.test('the MCP config lives outside the repository and workspace with mode 0600 and carries the token', async () => {
+    assert.equal(configPath.startsWith(tmpdir()), true, `${configPath} must stay under the OS temp dir`)
+    assert.equal(configPath.startsWith(workspace), false, `${configPath} must not be inside the workspace`)
     assert.equal(configPath.startsWith(ROOT), false, `${configPath} must not be inside the repository`)
     assert.equal((await stat(configPath)).mode & 0o777, 0o600)
     const config = JSON.parse(await readFile(configPath, 'utf8'))

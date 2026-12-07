@@ -26,7 +26,7 @@
  * Prints the evidence directory; a redacted summary lives in evidence.json.
  */
 import { spawnSync, spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -148,6 +148,47 @@ function loomProcessesFor(sessionId) {
 }
 
 
+/**
+ * Tool names the bridge child session actually called, read from the host's
+ * session log. This is the "fake pass" detector for stage 1: the bridge is
+ * supposed to reach the board only through `loom_exec`, never by calling a
+ * board tool itself.
+ * @param sessionId - the bridge child session id (member.id).
+ */
+async function bridgeSessionToolCalls(sessionId) {
+  const dshHome = process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh');
+  const sessionsRoot = path.join(dshHome, 'sessions');
+  if (!existsSync(sessionsRoot)) return { error: `no session store at ${sessionsRoot}` };
+  const logs = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (!entry.isDirectory()) continue;
+      if (entry.name === `session-${sessionId}` || entry.name === sessionId) {
+        const log = path.join(full, 'session.v4.jsonl.zstd');
+        if (existsSync(log)) logs.push(log);
+        continue;
+      }
+      walk(full);
+    }
+  };
+  walk(sessionsRoot);
+  if (logs.length === 0) return { error: `no session log for ${sessionId} under ${sessionsRoot}` };
+  const decoded = runCli('zstd', ['-dc', logs[0]], { timeoutMs: 120_000 });
+  if (decoded.exitCode !== 0) return { error: `zstd failed on ${logs[0]}: ${(decoded.stderr || '').trim()}` };
+  const names = [];
+  for (const line of decoded.stdout.split('\n')) {
+    if (!line.trim().startsWith('{')) continue;
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed.type === 'tool/call') names.push(String(parsed.data?.name ?? ''));
+    } catch {
+      // A partial line at the tail is fine; the calls we care about are early.
+    }
+  }
+  return { log: logs[0], names };
+}
+
 function loomAnswers(transcript) {
   const parts = [];
   for (const line of transcript.split('\n')) {
@@ -178,6 +219,8 @@ async function preflight() {
   const backend = path.join(REPO_ROOT, 'lib', 'loom', 'backend.js');
   record('preflight: built plugin exists (lib/loom/backend.js)', existsSync(backend), backend);
   if (!existsSync(backend)) throw new Error('run `pnpm build` first');
+  const zstd = runCli('zstd', ['--version'], { timeoutMs: 30_000 });
+  record('preflight: zstd is available for the bridge session-log assertion', zstd.exitCode === 0, (zstd.stdout || zstd.stderr).trim());
   const dshVersion = runCli('dsh', ['--version'], { timeoutMs: 30_000 });
   record('preflight: dsh CLI responds to --version', dshVersion.exitCode === 0, (dshVersion.stdout || dshVersion.stderr).trim());
   await mkdir(workspace, { recursive: true });
@@ -290,8 +333,17 @@ async function stage1() {
   record('stage1: real loom turn ran (runs>=1, lastRun ok)', loomRecord.runs >= 1 && loomRecord.lastRun.status === 'ok', `runs=${loomRecord.runs} durationMs=${loomRecord.lastRun?.durationMs} exitCode=${loomRecord.lastRun?.exitCode}`);
   record('stage1: Loom session used the MCP board (claim/update/send_message in transcript)', transcript.includes('mcp__agent-teams__claim_task') && transcript.includes('mcp__agent-teams__update_task') && transcript.includes('mcp__agent-teams__send_message'), transcriptFile);
   record('stage1: member reported to captain with source_task_id/attempt_id', Boolean(loomerReport?.sourceTaskId) && Boolean(loomerReport?.sourceAttemptId), JSON.stringify({ sourceTaskId: loomerReport?.sourceTaskId, sourceAttemptId: loomerReport?.sourceAttemptId }).slice(0, 300));
-  const mcpConfig = path.join(teamDir, 'loom', 'mcp', 'looper.json');
-  record('stage1: per-member MCP config written for the Loom session', existsSync(mcpConfig), mcpConfig);
+  const strayMcpConfigs = existsSync(path.join(teamDir, 'loom'))
+    ? readdirSync(path.join(teamDir, 'loom')).filter(name => name.startsWith('mcp') && name.endsWith('.json'))
+    : [];
+  record('stage1: no token-bearing MCP config is left inside the team directory', strayMcpConfigs.length === 0, strayMcpConfigs.join(', ') || 'none');
+  const bridgeCalls = await bridgeSessionToolCalls(member.id);
+  const bridgeOnlyLoom = bridgeCalls.names !== undefined && bridgeCalls.names.length > 0 && bridgeCalls.names.every(name => name === 'loom_exec');
+  record(
+    'stage1: the bridge session called only loom_exec (board access went through the MCP bridge)',
+    bridgeOnlyLoom,
+    bridgeCalls.error ?? `${bridgeCalls.log}: ${bridgeCalls.names.join(', ')}`,
+  );
   return { team, member, loomRecord, task1, captainSessionId: team.captainSessionId, loomSessionId: member.loomSessionId, stage1Token: TOKEN, stage2Token: RECALL };
 }
 

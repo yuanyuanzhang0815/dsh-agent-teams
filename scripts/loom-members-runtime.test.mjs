@@ -508,3 +508,199 @@ test('delivery: queue and steer stay on the bridge child and failures are report
   assert.equal(await deliverToMember(failing, captain, 'bridge-child', 'lost', new AbortController().signal, 'queue'), false)
   assert.match(warnings.at(-1) ?? '', /prompt delivery to member bridge-child failed: Error: member gone/)
 })
+
+// ── repair round 2: server-side board guard, tmp MCP config, cwd drift ──
+
+const { installBoardServer, clearBoardServer } = await import('../lib/loom/board.js')
+const { markBoardBridgeExec } = await import('../lib/loom/bridge-exec.js')
+const { writeLoomRecord } = await import('../lib/loom/state.js')
+const { registerAgentTeamsTools } = await import('../lib/tools.js')
+const { createTeamDir, writeTeam } = await import('../lib/state.js')
+
+/**
+ * Minimal agent row the tools accept as a caller.
+ * @param id - session id.
+ * @param cwd - session workspace.
+ */
+function fakeAgent(id, cwd) {
+  return {
+    id,
+    status: 'idle',
+    options: { provider: 'fixture', model: 'fixture' },
+    session: {
+      id,
+      header: { cwd, seedLength: 0 },
+      events: [],
+      append() {},
+      requestHeader() { return { config: { provider: 'fixture', model: 'fixture' } } },
+    },
+  }
+}
+
+/**
+ * Mount the real AgentTeams tools on a fake Context, as the plugin does.
+ * @param workspace - workspace that holds `.agent-teams`.
+ * @param agents - agents resolvable by session id.
+ */
+function mountTools(workspace, agents) {
+  const tools = new Map()
+  const ctx = {
+    agents: { get: id => agents.get(id), list: () => [...agents.values()] },
+    logger: { warn() {}, info() {}, debug() {}, error() {} },
+    on: () => () => {},
+    effect: () => () => {},
+    tools: { register: tool => { tools.set(tool.name, tool); return () => {} }, get: name => tools.get(name) },
+    subagents: {
+      registerContinuableSetup() {},
+      list: () => ['spawn'],
+      getProvider: () => ({ prepareContinuable() {}, capabilities: { persona: true, toolFilter: true } }),
+      async listChildren() { return [] },
+      async listDescendants() { return [] },
+      async drainContinuableChildren() {},
+      async followup() {},
+      interrupt() {},
+    },
+  }
+  registerAgentTeamsTools(ctx, {
+    stateDir: STATE_DIR, memberProvider: 'spawn', memberMaxDepth: 1, maxMembers: 8, profiles: {},
+  })
+  return tools
+}
+
+test('board guard: a Loom bridge session is refused by every member tool; the MCP marker passes', async t => {
+  const workspace = await makeWorkspace(t)
+  const stateRoot = join(workspace, STATE_DIR)
+  const member = {
+    id: 'bridge-1', name: 'worker', role: 'engineer', joinedAt: 1, status: 'idle',
+    loomSessionId: '3f1c9d2e-0a1b-4c3d-9e8f-1234567890ab',
+  }
+  const team = { ...makeTeam(member), captainSessionId: 'captain-1', members: [member] }
+  await createTeamDir(stateRoot, team)
+  const bridge = fakeAgent('bridge-1', workspace)
+  const tools = mountTools(workspace, new Map([['bridge-1', bridge]]))
+  const call = (name, exec, args) => tools.get(`agent_teams_${name}`).execute(args, exec)
+  const signal = new AbortController().signal
+
+  const argsByName = {
+    claim_task: { task_id: 't1' },
+    update_task: { task_id: 't1' },
+    send_message: { to: 'captain', content: 'hello' },
+    status: {},
+  }
+  for (const name of ['claim_task', 'update_task', 'send_message', 'status']) {
+    await assert.rejects(
+      call(name, { agent: bridge, signal }, argsByName[name]),
+      /Loom-backed member "worker" must act through loom_exec; board changes go through the MCP bridge/,
+      `${name} must refuse the bridge session itself`,
+    )
+  }
+
+  // The board bridge marks its executions after authenticating the token; those
+  // calls must reach the real tool body (which then fails on its own rules).
+  const marked = markBoardBridgeExec({ agent: bridge, signal })
+  await assert.rejects(
+    call('claim_task', marked, { task_id: 't1' }),
+    error => !/must act through loom_exec/.test(error.message),
+    'the MCP bridge path is not blocked by the guard',
+  )
+})
+
+test('board guard: a DSH-backed member is untouched by the Loom guard', async t => {
+  const workspace = await makeWorkspace(t)
+  const stateRoot = join(workspace, STATE_DIR)
+  const member = {
+    id: 'bridge-1', name: 'worker', role: 'engineer', joinedAt: 1, status: 'idle',
+    loomSessionId: '3f1c9d2e-0a1b-4c3d-9e8f-1234567890ab',
+  }
+  const team = { ...makeTeam(member), captainSessionId: 'captain-1', members: [member], memberBackend: 'dsh' }
+  await createTeamDir(stateRoot, team)
+  const bridge = fakeAgent('bridge-1', workspace)
+  const tools = mountTools(workspace, new Map([['bridge-1', bridge]]))
+  await assert.rejects(
+    tools.get('agent_teams_claim_task').execute({ task_id: 't1' }, { agent: bridge, signal: new AbortController().signal }),
+    error => !/must act through loom_exec/.test(error.message),
+    'dsh members keep their previous behavior',
+  )
+})
+
+test('defaults: the Loom permission mode stays bypassPermissions unless overridden', async () => {
+  const { DEFAULT_LOOM_PERMISSION_MODE } = await import('../lib/loom/backend.js')
+  assert.equal(DEFAULT_LOOM_PERMISSION_MODE, 'bypassPermissions')
+})
+
+test('board outage: a turn still runs without MCP, and the next turn gets its config back', async t => {
+  const fake = useFakeLoom(t, await createFakeLoom(t, {}))
+  const workspace = await makeWorkspace(t)
+  const { runtime } = installRuntime(t, fake, workspace, { mcp: true })
+  const member = makeMember()
+  const team = makeTeam(member)
+  await runtime.prepareMember({ team, member, workspace, bridgeSessionId: 'bridge-1' })
+
+  // No board server: the turn must still succeed, just without MCP.
+  const offline = await runTurn(runtime, team, member, workspace, 'first')
+  assert.equal(offline.isError, false)
+  assert.equal((await fake.calls()).at(-1).argv.includes('--mcp-config'), false, 'no board, no MCP config')
+
+  const bridge = fakeAgent('bridge-1', workspace)
+  const server = await installBoardServer({
+    resolveAgent: id => (id === 'bridge-1' ? bridge : undefined),
+    callTool: async () => ({ ok: true }),
+  })
+  t.after(() => { clearBoardServer(); return server.close() })
+
+  const online = await runTurn(runtime, team, member, workspace, 'second')
+  assert.equal(online.isError, false)
+  const args = (await fake.calls()).at(-1).argv
+  const index = args.indexOf('--mcp-config')
+  assert.notEqual(index, -1, 'the board is injected once it exists')
+  const configPath = args[index + 1]
+  assert.ok(configPath.startsWith(tmpdir()), `the MCP config must live outside the workspace, got ${configPath}`)
+  assert.ok(!configPath.startsWith(workspace), 'the MCP config never lands in the repository')
+  assert.equal(existsSync(configPath), false, 'the per-turn config is removed when the turn ends')
+
+  clearBoardServer()
+  const again = await runTurn(runtime, team, member, workspace, 'third')
+  assert.equal(again.isError, false)
+  assert.equal((await fake.calls()).at(-1).argv.includes('--mcp-config'), false, 'board loss only degrades the turn')
+})
+
+test('recovery: a moved workspace starts a new Loom session and tells the captain', async t => {
+  const fake = useFakeLoom(t, await createFakeLoom(t, {}))
+  const workspace = await makeWorkspace(t)
+  const { runtime } = installRuntime(t, fake, workspace)
+  const member = makeMember()
+  const team = makeTeam(member)
+  const first = await runtime.prepareMember({ team, member, workspace, bridgeSessionId: 'bridge-1' })
+  const stateRoot = join(workspace, STATE_DIR, 'loom-team')
+
+  // Simulate a workspace move: the record still points at the old cwd.
+  await writeLoomRecord(stateRoot, { ...first, cwd: '/srv/old/place' })
+  const moved = await runtime.prepareMember({ team, member, workspace, bridgeSessionId: 'bridge-1' })
+  assert.notEqual(moved.loomSessionId, first.loomSessionId, 'a moved workspace cannot resume the old session')
+  assert.equal(moved.sessionLost, true)
+  assert.equal(moved.runs, 0)
+  const notice = await readFile(join(stateRoot, 'inbox', 'captain.jsonl'), 'utf8')
+  assert.match(notice, /workspace moved from \/srv\/old\/place/)
+})
+
+test('recovery: a new bridge session leaves a bridge_respawned marker and keeps the Loom session', async t => {
+  const fake = useFakeLoom(t, await createFakeLoom(t, {}))
+  const workspace = await makeWorkspace(t)
+  const { runtime } = installRuntime(t, fake, workspace)
+  const member = makeMember()
+  const team = makeTeam(member)
+  const first = await runtime.prepareMember({ team, member, workspace, bridgeSessionId: 'bridge-1' })
+  const second = await runtime.prepareMember({ team, member, workspace, bridgeSessionId: 'bridge-2' })
+  assert.equal(second.loomSessionId, first.loomSessionId)
+  const transcript = await readFile(artifact(workspace, 'worker.events.jsonl'), 'utf8')
+  assert.match(transcript, /"type":"agent_teams\/bridge_respawned"/)
+})
+
+test('config: a team that already ran Loom members cannot fall back to dsh', async () => {
+  const { isLoomBackend } = await import('../lib/loom/backend.js')
+  const member = { id: 'bridge-1', name: 'worker', joinedAt: 1, status: 'idle', loomSessionId: '3f1c9d2e-0a1b-4c3d-9e8f-1234567890ab' }
+  const team = { ...makeTeam(member), memberBackend: undefined, members: [member] }
+  assert.equal(isLoomBackend(team, 'dsh'), true, 'an existing Loom team is never silently switched to dsh')
+  const dshTeam = { ...team, members: [{ ...member, loomSessionId: undefined }] }
+  assert.equal(isLoomBackend(dshTeam, 'dsh'), false)
+})

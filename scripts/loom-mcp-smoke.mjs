@@ -11,6 +11,7 @@
 //      and loom's argv carries `--mcp-config` + `--strict-mcp-config`.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -19,7 +20,7 @@ import { fileURLToPath } from 'node:url'
 
 import { createTeamDir, readTeam } from '../lib/state.js'
 import { registerAgentTeamsTools } from '../lib/tools.js'
-import { installBoardServer, callBoardToolFor, clearBoardServer, writeLoomMcpConfig } from '../lib/loom/board.js'
+import { installBoardServer, callBoardToolFor, clearBoardServer, removeLoomMcpConfig, writeLoomMcpConfig } from '../lib/loom/board.js'
 import { loomExecArgs } from '../lib/loom/backend.js'
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
@@ -163,15 +164,17 @@ try {
     teamId: team.id, member: 'beta', bridgeSessionId: 'bridge-beta', teamDir: stateRoot,
   })
 
-  // The config Loom would receive: outside the repo, mode 0600, token only there.
+  // The config Loom would receive: outside the repo and the workspace, mode
+  // 0600, token only there, removed when the turn ends.
   const configPath = await writeLoomMcpConfig({
-    teamDir: stateRoot, member: 'alpha', boardUrl: board.url, token: alphaToken.token,
-    teamId: team.id, bridgeScript: BRIDGE,
+    member: 'alpha', boardUrl: board.url, token: alphaToken.token,
+    teamId: team.id, bridgeScript: BRIDGE, runId: 'run-smoke', root: tmpdir(),
   })
   const configStat = await stat(configPath)
-  await check('mcp config lives outside the repository with mode 0600', () => {
-    assert.equal(configPath.startsWith(workspace), true, `${configPath} must stay under the temp workspace`)
+  await check('mcp config lives outside the repository and workspace with mode 0600', () => {
+    assert.equal(configPath.startsWith(tmpdir()), true, `${configPath} must stay under the OS temp dir`)
     assert.equal(configPath.startsWith(ROOT), false, `${configPath} must not be inside the repository`)
+    assert.equal(configPath.startsWith(workspace), false, `${configPath} must not be inside the workspace`)
     assert.equal(configStat.mode & 0o777, 0o600, `mode was ${(configStat.mode & 0o777).toString(8)}`)
     return configPath
   })
@@ -191,6 +194,11 @@ try {
     assert.equal(server.env.AGENT_TEAMS_BOARD_TOKEN, alphaToken.token)
     assert.equal(server.env.AGENT_TEAMS_MEMBER, 'alpha')
     return 'token only in the 0600 team file'
+  })
+  await check('the per-turn mcp config is removed after the turn', async () => {
+    await removeLoomMcpConfig(configPath)
+    assert.equal(existsSync(configPath), false, 'the token-bearing config must not outlive the turn')
+    return 'removed'
   })
   await check('the token is persisted as a hash, never as plaintext', async () => {
     const record = await readFile(join(stateRoot, 'loom', 'tokens', 'alpha.json'), 'utf8')
