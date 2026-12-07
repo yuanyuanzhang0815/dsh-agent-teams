@@ -1213,6 +1213,11 @@ async function spawnLoomBridge(
   const label = `${MEMBER_LABEL_PREFIX}${team.id}:${member.name}`
   const persona = loomBridgePersona(team, member)
   const toolFilter: MemberToolFilter = { allow: ['loom_exec'], deny: [...CAPTAIN_TOOL_NAMES] }
+  // Pass the setup through withPending: on hosts that spawn members as managed
+  // activations, the only chance to apply a tool filter is the child-ready
+  // hook, which reads this entry before the first request. Hosts that cannot
+  // apply it still fall back to the server-side board guard in the tools.
+  const setup: NonNullable<TeamMember['runtimeSetup']> = { persona, toolFilter }
   const start = await selections.withPending(captain.id, label, llmSelection, () => startMember(ctx.subagents, {
     provider: config.provider,
     label,
@@ -1230,7 +1235,7 @@ async function spawnLoomBridge(
       },
     },
     signal,
-  }))
+  }), setup)
   const workspace = captain.session.header.cwd ?? process.cwd()
   const record = await loom.prepareMember({
     team,
@@ -1246,7 +1251,7 @@ async function spawnLoomBridge(
   })
   member.id = start.childId
   member.loomSessionId = record.loomSessionId
-  if (usesManagedActivations(ctx.subagents)) member.runtimeSetup = { persona, toolFilter }
+  if (usesManagedActivations(ctx.subagents)) member.runtimeSetup = setup
 }
 
 /**

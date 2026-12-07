@@ -16,13 +16,15 @@
  * disk (mode 0600), never the token itself, and nothing here logs the secret.
  */
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 
 import { findTeamByParticipant } from '../state.ts'
+import { markBoardBridgeExec } from './bridge-exec.ts'
 
 /** Tool names the MCP bridge exposes, in design order. */
 export const BOARD_TOOL_NAMES = [
@@ -322,27 +324,33 @@ export async function callBoardToolFor(
   if (definition === undefined) {
     throw new Error(`the AgentTeams tool for "${tool}" is not registered in this host`)
   }
-  return await definition.execute(args, { agent: caller, signal } as unknown as ToolRunContext)
+  return await definition.execute(
+    args,
+    markBoardBridgeExec({ agent: caller, signal } as unknown as ToolRunContext),
+  )
 }
 
 /**
  * Write the `--mcp-config` file for one Loom turn.
- * The file lives under the team's Loom directory (never the repository) and is
- * readable only by the current user.
- * @param input - paths, endpoint and token to embed.
+ *
+ * The file carries a live token in its `env` block, so it must never live in a
+ * repository checkout: it is written under the system temp directory, readable
+ * only by the current user, and removed when the turn ends.
+ * @param input - endpoint, token and identity to embed.
  * @returns the config path to pass to `loom exec`.
  */
 export async function writeLoomMcpConfig(input: {
-  teamDir: string
   member: string
   boardUrl: string
   token: string
   teamId: string
   bridgeScript: string
+  runId: string
+  root?: string
 }): Promise<string> {
-  const dir = join(input.teamDir, 'loom', 'mcp')
-  await mkdir(dir, { recursive: true })
-  const path = join(dir, `${input.member}.json`)
+  const dir = mcpConfigDir(input.teamId, input.root)
+  await mkdir(dir, { recursive: true, mode: 0o700 })
+  const path = join(dir, `${sanitizeName(input.member)}-${sanitizeName(input.runId)}.json`)
   const config = {
     mcpServers: {
       'agent-teams': {
@@ -360,6 +368,34 @@ export async function writeLoomMcpConfig(input: {
   await writeFile(path, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 })
   await chmod(path, 0o600).catch(() => undefined)
   return path
+}
+
+/**
+ * Directory that holds per-turn MCP configs for one team.
+ * @param teamId - team id.
+ * @param root - temp root override (tests).
+ * @returns the directory path outside the workspace.
+ */
+export function mcpConfigDir(teamId: string, root?: string): string {
+  return join(root ?? tmpdir(), 'agent-teams-mcp', sanitizeName(teamId))
+}
+
+/**
+ * Remove one per-turn MCP config; failures are ignored because the token dies
+ * with the in-memory record anyway.
+ * @param path - config file written for the turn.
+ */
+export async function removeLoomMcpConfig(path: string): Promise<void> {
+  await rm(path, { force: true }).catch(() => undefined)
+}
+
+/**
+ * Keep temp paths readable while avoiding separators and traversal.
+ * @param value - team, member or run id.
+ * @returns a filesystem-safe fragment.
+ */
+function sanitizeName(value: string): string {
+  return value.replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 96)
 }
 
 /**

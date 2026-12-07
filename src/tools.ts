@@ -1,4 +1,5 @@
 import { drainMemberChildren } from './harness-compat.ts'
+import { isBoardBridgeExec } from './loom/bridge-exec.ts'
 /**
  * The `agent_teams_*` model-facing tools.
  *
@@ -88,7 +89,7 @@ import {
   validateMemberLlmSelections,
   type MemberRuntimeConfig,
 } from './members.ts'
-import { TERMINAL_TASK_STATUSES, type TeamMember, type TeamMessage, type TeamState, type TeamTask } from './types.ts'
+import { TERMINAL_TASK_STATUSES, type TeamLoomConfig, type TeamMember, type TeamMessage, type TeamState, type TeamTask } from './types.ts'
 import { collectCompletedDependencyOutputs, formatDependencyOutputs, installTeamScheduler } from './scheduler.ts'
 import { installMailboxAdmission, isCurrentMail, mailboxContent, mailboxPrompt, readCurrentMailboxLocked } from './mailbox.ts'
 import { resolveTeamProfile } from './profiles.ts'
@@ -159,6 +160,89 @@ export interface AgentTeamsRuntime {
   approveStagedTeam(captain: Agent, teamId: string, signal?: AbortSignal): Promise<{ teamId: string; members: number; tasks: number }>
   continueStagedPlanning(captain: Agent, teamId: string): Promise<{ teamId: string; alreadyWaiting: boolean }>
   discardStagedTeam(captain: Agent, teamId: string): Promise<{ teamId: string }>
+}
+
+/**
+ * Refuse direct board calls from a Loom member's DSH bridge session.
+ *
+ * The bridge session exists to forward exactly one `loom_exec` per turn: the
+ * real member runs inside Loom and reaches the board through the MCP bridge,
+ * whose executions are marked here. Hosts that cannot apply a tool filter to
+ * the bridge child (the 0.2.2 managed-activation path drops it) would otherwise
+ * let the bridge model do the work itself, which is what makes Loom members
+ * fake-pass. Calls carrying the MCP bridge mark are unaffected.
+ * @param exec - execution context of the member tool.
+ * @param team - team that owns the caller.
+ * @param caller - the calling agent.
+ */
+function assertBoardToolAllowed(exec: ToolRunContext, team: TeamState, caller: Agent): void {
+  if (isBoardBridgeExec(exec)) return
+  if (team.memberBackend !== 'loom') return
+  const member = team.members.find(candidate => candidate.id === caller.id && candidate.status !== 'removed')
+  if (member === undefined || member.loomSessionId === undefined) return
+  throw new Error(
+    `Loom-backed member "${member.name}" must act through loom_exec; board changes go through the MCP bridge`,
+  )
+}
+
+/** Team-level Loom configuration parsed from tool arguments. */
+interface TeamLoomArgs {
+  memberBackend?: 'dsh' | 'loom'
+  loom?: TeamLoomConfig
+}
+
+/**
+ * Parse the optional `member_backend` / `loom` arguments of a create or plan
+ * edit. Team-level configuration is the product contract: it must be persisted
+ * in team.json so a later plugin-config change cannot silently move a team from
+ * Loom to DSH (or the other way around).
+ * @param memberBackend - requested backend.
+ * @param loom - requested Loom block.
+ * @returns the fields to persist (empty when nothing was requested).
+ */
+function parseTeamLoomArgs(
+  memberBackend: 'dsh' | 'loom' | undefined,
+  loom: {
+    executable?: string
+    model?: string
+    permission_mode?: 'default' | 'acceptEdits' | 'bypassPermissions'
+    turn_timeout_ms?: number
+    max_result_chars?: number
+  } | undefined,
+): TeamLoomArgs {
+  const out: TeamLoomArgs = {}
+  if (memberBackend !== undefined) out.memberBackend = memberBackend
+  if (loom !== undefined) {
+    const block: TeamLoomConfig = {}
+    if (loom.executable !== undefined && loom.executable.trim() !== '') block.executable = loom.executable.trim()
+    if (loom.model !== undefined && loom.model.trim() !== '') block.model = loom.model.trim()
+    if (loom.permission_mode !== undefined) block.permissionMode = loom.permission_mode
+    if (loom.turn_timeout_ms !== undefined) {
+      if (!Number.isInteger(loom.turn_timeout_ms) || loom.turn_timeout_ms <= 0) {
+        throw new Error('loom.turn_timeout_ms must be a positive integer')
+      }
+      block.turnTimeoutMs = loom.turn_timeout_ms
+    }
+    if (loom.max_result_chars !== undefined) {
+      if (!Number.isInteger(loom.max_result_chars) || loom.max_result_chars <= 0) {
+        throw new Error('loom.max_result_chars must be a positive integer')
+      }
+      block.maxResultChars = loom.max_result_chars
+    }
+    out.loom = block
+  }
+  return out
+}
+
+/**
+ * Fail when a team already started members and its execution backend is being
+ * changed: switching would move live sessions between backends.
+ * @param team - current team state.
+ */
+function assertBackendNotFixed(team: TeamState): void {
+  if (team.members.some(member => member.id !== '' && member.status !== 'removed')) {
+    throw new Error('member backend is fixed once members are running')
+  }
 }
 
 /** The caller agent, or a loud failure for non-agent callers. */
@@ -992,6 +1076,23 @@ export function registerAgentTeamsTools(ctx: Context, config: ToolsConfig): Agen
         enum: ['required', 'automatic'],
         description: 'required stages the plan for explicit user review; automatic starts immediately. Defaults to automatic for API compatibility.',
       },
+      member_backend: {
+        type: 'string',
+        enum: ['dsh', 'loom'],
+        description: 'Execution backend for this team\'s members. dsh (default) spawns continuable DSH subagent sessions; loom keeps one DSH bridge session per member but runs the real work in a persistent local Loom session. Persisted in team.json and fixed once members are running.',
+      },
+      loom: {
+        type: 'object',
+        additionalProperties: false,
+        description: 'Loom backend settings for this team (only meaningful with member_backend=loom). Kept in team.json so the team keeps its route regardless of plugin configuration changes.',
+        properties: {
+          executable: { type: 'string', description: 'Loom CLI executable; defaults to "loom".' },
+          model: { type: 'string', description: 'Optional Loom model hint (--model); the ADE route is used when omitted.' },
+          permission_mode: { type: 'string', enum: ['default', 'acceptEdits', 'bypassPermissions'], description: 'Loom permission mode for member turns. bypassPermissions runs member commands without approval.' },
+          turn_timeout_ms: { type: 'number', description: 'Per-turn timeout in milliseconds; the process group is killed when it elapses.' },
+          max_result_chars: { type: 'number', description: 'Maximum characters of Loom output returned to the bridge model.' },
+        },
+      },
     },
     output: {
       schema: {
@@ -1053,6 +1154,7 @@ export function registerAgentTeamsTools(ctx: Context, config: ToolsConfig): Agen
       // the profile / inline-plan exclusion below stays untouched.
       const inlinePlan = args.plan !== undefined && !isEmptyInlinePlan(args.plan) ? args.plan : undefined
       if (profileName !== undefined && inlinePlan !== undefined) throw new Error('choose either a configured profile or an inline plan')
+      const teamLoom = parseTeamLoomArgs(args.member_backend, args.loom)
       const created = await withTeamLock(captainLockKey(stateRoot, captain.id), async () => {
         const current = await findTeamByParticipant(stateRoot, captain.id, await leadIdentityOfAsync(ctx, captain.session))
         if (current !== undefined) {
@@ -1079,11 +1181,13 @@ export function registerAgentTeamsTools(ctx: Context, config: ToolsConfig): Agen
               tasks: [],
               taskSeq: 0,
               ...staged ? { phase: 'staged' as const, planReviewState: 'awaiting_review' as const } : {},
+              ...teamLoom.memberBackend === undefined ? {} : { memberBackend: teamLoom.memberBackend },
+              ...teamLoom.loom === undefined ? {} : { loom: teamLoom.loom },
             }
             await createTeamDir(stateRoot, state)
             return { committed: true as const, state }
           }
-          return initializeProfileTeam({
+          const created = await initializeProfileTeam({
             ctx,
             config,
             memberSelections,
@@ -1097,6 +1201,22 @@ export function registerAgentTeamsTools(ctx: Context, config: ToolsConfig): Agen
             description: args.description,
             staged,
           })
+          if (created.committed && (teamLoom.memberBackend !== undefined || teamLoom.loom !== undefined)) {
+            // initializeProfileTeam owns the profile snapshot, not the backend:
+            // persist the team-level Loom contract in the same lock so a later
+            // plugin-config change cannot silently re-route the team.
+            const fresh = await readTeam(stateRoot, teamId)
+            if (fresh !== undefined) {
+              const patched: TeamState = {
+                ...fresh,
+                ...teamLoom.memberBackend === undefined ? {} : { memberBackend: teamLoom.memberBackend },
+                ...teamLoom.loom === undefined ? {} : { loom: teamLoom.loom },
+              }
+              await writeTeam(stateRoot, patched)
+              return { committed: true as const, state: patched }
+            }
+          }
+          return created
         })
       })
       if (created.committed) {
@@ -1211,6 +1331,23 @@ export function registerAgentTeamsTools(ctx: Context, config: ToolsConfig): Agen
           },
         },
       },
+      member_backend: {
+        type: 'string',
+        enum: ['dsh', 'loom'],
+        description: 'Change the team\'s execution backend while the plan is still staged. Rejected with "member backend is fixed once members are running" after any member has a live session.',
+      },
+      loom: {
+        type: 'object',
+        additionalProperties: false,
+        description: 'Replace the team-level Loom block; same fields as agent_teams_create.loom.',
+        properties: {
+          executable: { type: 'string' },
+          model: { type: 'string' },
+          permission_mode: { type: 'string', enum: ['default', 'acceptEdits', 'bypassPermissions'] },
+          turn_timeout_ms: { type: 'number' },
+          max_result_chars: { type: 'number' },
+        },
+      },
     },
     output: {
       schema: {
@@ -1235,7 +1372,34 @@ export function registerAgentTeamsTools(ctx: Context, config: ToolsConfig): Agen
       const captain = requireCaptain(exec)
       const workspace = workspaceOf(captain)
       const team = await requireCaptainTeam(ctx, workspace, config, captain)
-      if (args.operations.length === 0) throw new Error('at least one staged plan operation is required')
+      const stateRoot = stateRootOf(workspace, config)
+      const backendEdit = parseTeamLoomArgs(args.member_backend, args.loom)
+      const changesBackend = backendEdit.memberBackend !== undefined || backendEdit.loom !== undefined
+      if (args.operations.length === 0 && !changesBackend) throw new Error('at least one staged plan operation is required')
+      if (changesBackend) {
+        await withTeamLock(teamLockKey(stateRoot, team.id), async () => {
+          const fresh = await readTeam(stateRoot, team.id)
+          if (fresh === undefined) throw new Error(`team "${team.id}" no longer exists`)
+          assertBackendNotFixed(fresh)
+          await writeTeam(stateRoot, {
+            ...fresh,
+            ...backendEdit.memberBackend === undefined ? {} : { memberBackend: backendEdit.memberBackend },
+            ...backendEdit.loom === undefined ? {} : { loom: backendEdit.loom },
+          })
+        })
+      }
+      if (args.operations.length === 0) {
+        const current = await readTeam(stateRoot, team.id) ?? team
+        return {
+          status: current.phase ?? 'running',
+          team_id: current.id,
+          members: current.members.length,
+          tasks: current.tasks.length,
+          dependencies: current.tasks.reduce((sum, task) => sum + task.dependencies.length, 0),
+          roster: current.members.map(member => member.name),
+          graph: current.tasks.map(task => `${task.id}: ${task.subject}`),
+        }
+      }
 
       const mutations: StagedPlanMutation[] = args.operations.map((operation, index) => {
         const label = `operation ${index + 1} (${operation.action})`
@@ -1830,6 +1994,7 @@ export function registerAgentTeamsTools(ctx: Context, config: ToolsConfig): Agen
       const workspace = workspaceOf(caller)
       const stateRoot = stateRootOf(workspace, config)
       const team = await requireParticipantTeam(ctx, workspace, config, caller)
+      assertBoardToolAllowed(exec, team, caller)
       return withTeamLock(teamLockKey(stateRoot, team.id), async () => {
         const { team: fresh, identity } = await requireFreshParticipant(ctx, stateRoot, team.id, caller.id)
         const task = requireTask(fresh, args.task_id)
@@ -2002,6 +2167,7 @@ export function registerAgentTeamsTools(ctx: Context, config: ToolsConfig): Agen
       const workspace = workspaceOf(caller)
       const stateRoot = stateRootOf(workspace, config)
       const team = await requireParticipantTeam(ctx, workspace, config, caller)
+      assertBoardToolAllowed(exec, team, caller)
       let followUpMessage: import('./types.ts').TeamMessage | undefined
       const updated = await withTeamLock(teamLockKey(stateRoot, team.id), async () => {
         const { team: fresh, identity } = await requireFreshParticipant(ctx, stateRoot, team.id, caller.id)
@@ -2255,6 +2421,7 @@ export function registerAgentTeamsTools(ctx: Context, config: ToolsConfig): Agen
       const workspace = workspaceOf(caller)
       const stateRoot = stateRootOf(workspace, config)
       const team = await requireParticipantTeam(ctx, workspace, config, caller)
+      assertBoardToolAllowed(exec, team, caller)
       const to = args.to.trim()
       const prepared = await withTeamLock(teamLockKey(stateRoot, team.id), async () => {
         const { team: fresh, identity } = await requireFreshParticipant(ctx, stateRoot, team.id, caller.id)
@@ -2372,6 +2539,7 @@ export function registerAgentTeamsTools(ctx: Context, config: ToolsConfig): Agen
       const workspace = workspaceOf(caller)
       const stateRoot = stateRootOf(workspace, config)
       const located = await requireParticipantTeam(ctx, workspace, config, caller)
+      assertBoardToolAllowed(exec, located, caller)
       if (await sessionLeadsTeamAsync(ctx, located, caller.id)) {
         await scheduler.kickTeam(workspace, located.id, await memberOperationParent(ctx, located, caller))
       }

@@ -179,7 +179,7 @@ export async function appendLoomTranscriptLine(stateRoot: string, member: string
 /** Event shape appended for a turn boundary marker. */
 export interface LoomTurnMarker {
   /** `turn` bookkeeping, or a one-off session-loss notice. */
-  type: 'agent_teams/turn' | 'agent_teams/session_lost'
+  type: 'agent_teams/turn' | 'agent_teams/session_lost' | 'agent_teams/bridge_respawned'
   runId?: string
   phase?: 'start' | 'end'
   at: number
@@ -194,6 +194,7 @@ export interface LoomTurnMarker {
  * @param event - event payload.
  */
 export async function appendLoomTurnMarker(stateRoot: string, member: string, event: LoomTurnMarker): Promise<void> {
+  await ensureLoomDir(stateRoot)
   await appendLoomTranscriptLine(stateRoot, member, JSON.stringify(event as unknown as LoomStreamEvent))
 }
 

@@ -16,7 +16,7 @@ import { randomUUID } from 'node:crypto'
 import { readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { activeBoardServer, writeLoomMcpConfig } from './board.ts'
+import { activeBoardServer, removeLoomMcpConfig, writeLoomMcpConfig } from './board.ts'
 import { appendMailbox, CAPTAIN_KEY, createMessage } from '../state.ts'
 import type { TeamMember, TeamState } from '../types.ts'
 import { loomMemberPersona } from './prompt.ts'
@@ -121,6 +121,15 @@ export interface LoomRuntime {
   dispose(): void
 }
 
+/**
+ * Default Loom permission mode for member turns.
+ *
+ * The user explicitly chose `bypassPermissions`: members run arbitrary commands
+ * inside their own workspace without per-command approval. The team or plugin
+ * configuration can override it, but the default must not drift silently.
+ */
+export const DEFAULT_LOOM_PERMISSION_MODE: LoomPermissionMode = 'bypassPermissions'
+
 /** Inputs of {@link LoomRuntime.prepareMember}. */
 export interface PrepareLoomMemberInput {
   team: TeamState
@@ -157,8 +166,12 @@ export function activeLoomRuntime(): LoomRuntime | undefined {
  * @param fallback - plugin default when no runtime is installed.
  */
 export function isLoomBackend(team: TeamState, fallback: 'dsh' | 'loom' = 'dsh'): boolean {
-  const backend = team.memberBackend ?? current?.options.memberBackend ?? fallback
-  return backend === 'loom'
+  if (team.memberBackend !== undefined) return team.memberBackend === 'loom'
+  // A team that already ran Loom members keeps its backend even when the
+  // plugin/team config is flipped back to `dsh`: silently routing its members
+  // through the DSH path would orphan their Loom sessions.
+  if (team.members.some(member => member.status !== 'removed' && member.loomSessionId !== undefined)) return true
+  return (current?.options.memberBackend ?? fallback) === 'loom'
 }
 
 /**
@@ -184,6 +197,9 @@ export function installLoomRuntime(
       const existing = await readLoomRecord(stateRoot, input.member.name)
       const now = Date.now()
       const effective = resolveRuntimeOptions(options, input.team)
+      // Loom keys conversations by the working directory it created them in, so a
+      // moved workspace silently resumes nothing: treat it as a lost session.
+      const moved = existing !== undefined && existing.cwd !== input.workspace
       const record: LoomMemberRecord = existing === undefined
         ? {
             version: 1,
@@ -207,13 +223,34 @@ export function installLoomRuntime(
             // Loom session — the authoritative conversation — stays the same.
             bridgeSessionId: input.bridgeSessionId,
             cwd: input.workspace,
+            ...(moved
+              ? { loomSessionId: randomUUID(), runs: 0, sessionLost: true }
+              : {}),
             bridgeProvider: input.bridgeProvider ?? existing.bridgeProvider,
             bridgeModel: input.bridgeModel ?? existing.bridgeModel,
             permissionMode: effective.permissionMode,
             model: effective.model ?? existing.model,
             updatedAt: now,
           }
+      if (existing !== undefined && existing.bridgeSessionId !== input.bridgeSessionId) {
+        await appendLoomTurnMarker(stateRoot, input.member.name, {
+          type: 'agent_teams/bridge_respawned',
+          at: now,
+          member: input.member.name,
+          bridgeSessionId: input.bridgeSessionId,
+        })
+      }
       await writeLoomRecord(stateRoot, record)
+      if (moved && existing !== undefined) {
+        await notifySessionLost(
+          join(input.workspace, options.stateDir),
+          stateRoot,
+          { team: input.team, member: input.member, bridgeSessionId: input.bridgeSessionId, workspace: input.workspace, prompt: '' },
+          existing.loomSessionId,
+          record.loomSessionId,
+          `the member workspace moved from ${existing.cwd} to ${input.workspace}`,
+        ).catch(() => undefined)
+      }
       return record
     },
 
@@ -241,10 +278,11 @@ export function installLoomRuntime(
       request.signal?.addEventListener('abort', onOuterAbort, { once: true })
       active.set(request.bridgeSessionId, { controller, member: memberName, runId })
       const startedAt = Date.now()
-      const mcpConfigPath = await prepareBoardAccess(stateRoot, request, effective).catch((error: unknown) => {
+      const access = await prepareBoardAccess(stateRoot, request, effective, runId).catch((error: unknown) => {
         logger.warn(`agent-teams: could not prepare the board bridge for member "${memberName}": ${String(error)}`)
-        return effective.mcpConfigPath
+        return undefined
       })
+      const mcpConfigPath = access?.path ?? effective.mcpConfigPath
       const turnOptions = mcpConfigPath === undefined ? effective : { ...effective, mcpConfigPath }
       await appendLoomTurnMarker(stateRoot, memberName, {
         type: 'agent_teams/turn', runId, phase: 'start', at: startedAt,
@@ -354,6 +392,7 @@ export function installLoomRuntime(
       } finally {
         request.signal?.removeEventListener('abort', onOuterAbort)
         active.delete(request.bridgeSessionId)
+        await access?.cleanup()
         await lock.release()
       }
     },
@@ -480,10 +519,11 @@ async function prepareBoardAccess(
   stateRoot: string,
   request: LoomTurnRequest,
   options: LoomRuntimeOptions,
-): Promise<string | undefined> {
-  if (options.mcp === false) return options.mcpConfigPath
+  runId: string,
+): Promise<{ path: string; cleanup: () => Promise<void> } | undefined> {
+  if (options.mcp === false) return undefined
   const board = activeBoardServer()
-  if (board === undefined) return options.mcpConfigPath
+  if (board === undefined) return undefined
   const issued = await board.issueToken({
     teamId: request.team.id,
     member: request.member.name,
@@ -491,14 +531,15 @@ async function prepareBoardAccess(
     teamDir: stateRoot,
     ...(options.mcpTokenTtlMs === undefined ? {} : { ttlMs: options.mcpTokenTtlMs }),
   })
-  return writeLoomMcpConfig({
-    teamDir: stateRoot,
+  const path = await writeLoomMcpConfig({
     member: request.member.name,
     boardUrl: board.url,
     token: issued.token,
     teamId: request.team.id,
     bridgeScript: fileURLToPath(new URL('../../scripts/loom-mcp-bridge.mjs', import.meta.url)),
+    runId,
   })
+  return { path, cleanup: () => removeLoomMcpConfig(path) }
 }
 
 /** Build argv for one turn (prompt last, so it stays a single positional arg). */
@@ -605,10 +646,12 @@ async function notifySessionLost(
   request: LoomTurnRequest,
   previousSessionId: string,
   nextSessionId: string,
+  reason?: string,
 ): Promise<void> {
-  const text = `Loom session lost for member "${request.member.name}": the previous session `
-    + `${previousSessionId} no longer exists in the Loom CLI, so a new session ${nextSessionId} was created `
-    + 'for this turn. Earlier Loom-side conversation is gone; re-send any context the member needs.'
+  const because = reason ?? 'the previous session no longer exists in the Loom CLI'
+  const text = `Loom session lost for member "${request.member.name}" (previous session ${previousSessionId}): `
+    + `${because}, so a new session ${nextSessionId} was created for this member. `
+    + 'Earlier Loom-side conversation is gone; re-send any context the member needs.'
   await appendMailbox(baseRoot, request.team.id, CAPTAIN_KEY, createMessage(request.member.name, CAPTAIN_KEY, text))
   // Keep a copy next to the member files so the notice survives a captain that
   // never reads its mailbox this session.

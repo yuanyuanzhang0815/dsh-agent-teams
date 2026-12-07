@@ -47,7 +47,7 @@ import { parseToolPolicies, type MemberToolPolicy } from './tool-policies.ts'
 import { installTeamCapabilities } from './capabilities.ts'
 import { agentTeamsSource, observedSessionFormatVersion } from './harness-compat.ts'
 import { TEAM_TOOL_NAMES } from './tool-names.ts'
-import { installLoomRuntime, type LoomRuntimeOptions } from './loom/backend.ts'
+import { DEFAULT_LOOM_PERMISSION_MODE, installLoomRuntime, type LoomRuntimeOptions } from './loom/backend.ts'
 import { registerLoomExecTool } from './loom/tool.ts'
 
 import { authenticatedWebRoutes, readJsonRequest, RequestBodyError, writeJsonWithEtag, type BrowserRequestGate, type WebRouteHost } from './web-routes.ts'
@@ -280,7 +280,7 @@ export function apply(ctx: Context, config: Config): void {
     executable: config.loom?.executable ?? 'loom',
     // Explicit product decision: unattended member turns must never stall on an
     // approval prompt. See the Config doc for the risk this accepts.
-    permissionMode: config.loom?.permissionMode ?? 'bypassPermissions',
+    permissionMode: config.loom?.permissionMode ?? DEFAULT_LOOM_PERMISSION_MODE,
     turnTimeoutMs: config.loom?.turnTimeoutMs ?? 1_800_000,
     maxResultChars: config.loom?.maxResultChars ?? 60_000,
     ...(config.loom?.model === undefined ? {} : { model: config.loom.model }),
