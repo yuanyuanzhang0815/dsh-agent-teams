@@ -20,6 +20,7 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import z from '@deepseek-ai/schemastery'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 // Declaration merges make ctx.subagents and ctx.systemPrompt visible.
@@ -38,7 +39,8 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { collectArchivedTeamsActivity, collectTeamsActivity } from './snapshot.ts'
-import { findTeamByCaptain } from './state.ts'
+import { findTeamByCaptain, findTeamByParticipant } from './state.ts'
+import { callBoardToolFor, clearBoardServer, installBoardServer, type BoardServer } from './loom/board.ts'
 import { leadIdentityOfAsync } from './lineage.ts'
 import { formatProfilesForPrompt, type TeamProfileConfig } from './profiles.ts'
 import { parseToolPolicies, type MemberToolPolicy } from './tool-policies.ts'
@@ -294,6 +296,34 @@ export function apply(ctx: Context, config: Config): void {
   )
 
   const agentTeamsRuntime = registerAgentTeamsTools(ctx, resolved)
+
+  // The Loom session runs in its own process and cannot see this host's team
+  // state. Its MCP bridge therefore posts to a loopback endpoint that
+  // re-authenticates the member token and then runs the very same tool bodies
+  // the DSH member tools use, so identity, attempt ids and locks stay single.
+  ctx.effect(() => {
+    let board: BoardServer | undefined
+    let disposed = false
+    void installBoardServer({
+      resolveAgent: bridgeSessionId => ctx.agents.get(bridgeSessionId as SessionId),
+      callTool: (tool, caller, args, signal) => callBoardToolFor(ctx, resolved.stateDir, tool, caller, args, signal),
+      logger: { warn: (message: string) => { ctx.logger.warn(message) } },
+    }).then(installed => {
+      if (disposed) {
+        void installed.close()
+        return
+      }
+      board = installed
+      ctx.logger.info(`agent-teams: team board bridge listening on ${installed.url}`)
+    }).catch((error: unknown) => {
+      ctx.logger.warn(`agent-teams: the team board bridge is unavailable: ${error instanceof Error ? error.message : String(error)}`)
+    })
+    return () => {
+      disposed = true
+      clearBoardServer()
+      if (board !== undefined) void board.close()
+    }
+  }, 'agent-teams: Loom board bridge')
   installTeamCapabilities(ctx, {
     stateDir: resolved.stateDir,
     isPendingMember: agentTeamsRuntime.isPendingMember,
@@ -607,3 +637,4 @@ export function apply(ctx: Context, config: Config): void {
     }
   })
 }
+

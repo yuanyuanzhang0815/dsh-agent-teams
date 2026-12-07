@@ -15,6 +15,8 @@
 import { randomUUID } from 'node:crypto'
 import { readdir } from 'node:fs/promises'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { activeBoardServer, writeLoomMcpConfig } from './board.ts'
 import { appendMailbox, CAPTAIN_KEY, createMessage } from '../state.ts'
 import type { TeamMember, TeamState } from '../types.ts'
 import { loomMemberPersona } from './prompt.ts'
@@ -57,6 +59,10 @@ export interface LoomRuntimeOptions {
   maxResultChars: number
   /** Optional MCP config file injected with `--mcp-config --strict-mcp-config`. */
   mcpConfigPath?: string
+  /** Expose the team board to Loom through the MCP bridge (default true). */
+  mcp?: boolean
+  /** Lifetime of the per-turn board token. */
+  mcpTokenTtlMs?: number
 }
 
 /** One delivered turn. */
@@ -235,6 +241,11 @@ export function installLoomRuntime(
       request.signal?.addEventListener('abort', onOuterAbort, { once: true })
       active.set(request.bridgeSessionId, { controller, member: memberName, runId })
       const startedAt = Date.now()
+      const mcpConfigPath = await prepareBoardAccess(stateRoot, request, effective).catch((error: unknown) => {
+        logger.warn(`agent-teams: could not prepare the board bridge for member "${memberName}": ${String(error)}`)
+        return effective.mcpConfigPath
+      })
+      const turnOptions = mcpConfigPath === undefined ? effective : { ...effective, mcpConfigPath }
       await appendLoomTurnMarker(stateRoot, memberName, {
         type: 'agent_teams/turn', runId, phase: 'start', at: startedAt,
         member: memberName, bridgeSessionId: request.bridgeSessionId,
@@ -242,7 +253,7 @@ export function installLoomRuntime(
       try {
         const first = record.runs === 0
         let result = await runOnce({
-          options: effective,
+          options: turnOptions,
           record,
           prompt: request.prompt,
           workspace: request.workspace,
@@ -260,7 +271,7 @@ export function installLoomRuntime(
           // The previous create reached Loom but our process died before the
           // record was updated; the session exists, so continue it.
           result = await runOnce({
-            options: effective,
+            options: turnOptions,
             record,
             prompt: request.prompt,
             workspace: request.workspace,
@@ -285,7 +296,7 @@ export function installLoomRuntime(
           )
           await notifySessionLost(join(request.workspace, options.stateDir), stateRoot, request, record.loomSessionId, replacement.loomSessionId)
           result = await runOnce({
-            options: effective,
+            options: turnOptions,
             record: replacement,
             prompt: request.prompt,
             workspace: request.workspace,
@@ -454,6 +465,40 @@ interface RunOnceInput {
   create: boolean
   signal: AbortSignal
   onLine: (line: string) => void
+}
+
+/**
+ * Issue a short-lived board token for this turn and write the MCP config Loom
+ * should load. The token is regenerated every turn; the config file lives in the
+ * team's Loom directory with mode 0600 and is never part of the repository.
+ * @param stateRoot - team directory that owns the Loom files.
+ * @param request - the turn being prepared.
+ * @param options - effective runtime options.
+ * @returns the `--mcp-config` path, or undefined when the board is not exposed.
+ */
+async function prepareBoardAccess(
+  stateRoot: string,
+  request: LoomTurnRequest,
+  options: LoomRuntimeOptions,
+): Promise<string | undefined> {
+  if (options.mcp === false) return options.mcpConfigPath
+  const board = activeBoardServer()
+  if (board === undefined) return options.mcpConfigPath
+  const issued = await board.issueToken({
+    teamId: request.team.id,
+    member: request.member.name,
+    bridgeSessionId: request.bridgeSessionId,
+    teamDir: stateRoot,
+    ...(options.mcpTokenTtlMs === undefined ? {} : { ttlMs: options.mcpTokenTtlMs }),
+  })
+  return writeLoomMcpConfig({
+    teamDir: stateRoot,
+    member: request.member.name,
+    boardUrl: board.url,
+    token: issued.token,
+    teamId: request.team.id,
+    bridgeScript: fileURLToPath(new URL('../../scripts/loom-mcp-bridge.mjs', import.meta.url)),
+  })
 }
 
 /** Build argv for one turn (prompt last, so it stays a single positional arg). */
