@@ -26,6 +26,9 @@ import { mailboxPrompt } from './mailbox.ts'
 import { nearestLiveLead } from './lineage.ts'
 import { appendTeamEvent, captainSessionOf } from './events.ts'
 import type { MemberToolFilter } from './tool-policies.ts'
+import { CAPTAIN_TOOL_NAMES } from './tool-names.ts'
+import { activeLoomRuntime, interruptLoomRun, type LoomRuntime } from './loom/backend.ts'
+import { loomBridgePersona } from './loom/prompt.ts'
 import { TERMINAL_TASK_STATUSES, type TeamMember, type TeamState, type TeamTask } from './types.ts'
 
 /** Persona snapshot of a profile protocol; the full text lives on team.json. */
@@ -1102,6 +1105,14 @@ export async function spawnMember(
   if (!usesManagedActivations(ctx.subagents) && !legacyCapabilities.toolFilter) {
     throw new Error(`agent-teams: provider "${config.provider}" cannot restrict captain-only tools for members`)
   }
+  // Loom-backed teams keep the same continuable child as a conversation bridge,
+  // but the child's only capability is `loom_exec`; the work happens in the
+  // member's persistent Loom session instead of the child's model turn.
+  const loom = activeLoomRuntime()
+  if (loom !== undefined && loom.isLoomTeam(team)) {
+    await spawnLoomBridge(ctx, loom, config, selections, llmSelection, captain, team, member, signal, initialPrompt)
+    return
+  }
   const label = `${MEMBER_LABEL_PREFIX}${team.id}:${member.name}`
   // Best-effort visibility only: `memberMaxDepth` is member-relative, while the
   // Host caps absolute depth. A member occupies depth 1, so the default Host
@@ -1166,6 +1177,79 @@ export async function spawnMember(
 }
 
 /**
+ * Spawn the DSH bridge child of a Loom-backed member.
+ *
+ * The child is an ordinary continuable member session (so the session page,
+ * delivery, steering, interrupt and cold resume keep working); only its persona
+ * and filter differ. The Loom session id is created here and persisted in the
+ * member's durable record, mirrored onto the member row for observability.
+ *
+ * `member.id` is assigned only after the record is written: a member whose Loom
+ * record could not be prepared must stay unspawned so the captain sees the
+ * error instead of a bridge that cannot do anything.
+ * @param ctx - the plugin context.
+ * @param loom - the installed Loom runtime.
+ * @param config - resolved member runtime knobs (bridge provider/model).
+ * @param selections - fresh/cold child model-selection bridge.
+ * @param llmSelection - resolved bridge provider/model/reasoning snapshot.
+ * @param captain - the exact live captain agent.
+ * @param team - the team record (read-only here).
+ * @param member - the member draft whose `id` is filled on success.
+ * @param signal - caller cancellation.
+ * @param initialPrompt - first turn text; the welcome message when omitted.
+ */
+async function spawnLoomBridge(
+  ctx: Context,
+  loom: LoomRuntime,
+  config: MemberRuntimeConfig,
+  selections: MemberSelectionRuntime,
+  llmSelection: MemberLlmSelection,
+  captain: Agent,
+  team: TeamState,
+  member: TeamMember,
+  signal: AbortSignal,
+  initialPrompt?: string,
+): Promise<void> {
+  const label = `${MEMBER_LABEL_PREFIX}${team.id}:${member.name}`
+  const persona = loomBridgePersona(team, member)
+  const toolFilter: MemberToolFilter = { allow: ['loom_exec'], deny: [...CAPTAIN_TOOL_NAMES] }
+  const start = await selections.withPending(captain.id, label, llmSelection, () => startMember(ctx.subagents, {
+    provider: config.provider,
+    label,
+    request: {
+      prompt: [{ type: 'text', text: initialPrompt ?? memberWelcome(team, member.name) }],
+      parent: captain,
+      persona,
+      toolFilter,
+      agentOptions: {
+        provider: llmSelection.provider,
+        model: llmSelection.model,
+        ...llmSelection.reasoningEffort === undefined
+          ? {}
+          : { reasoningEffort: ReasoningEffortId(llmSelection.reasoningEffort) },
+      },
+    },
+    signal,
+  }))
+  const workspace = captain.session.header.cwd ?? process.cwd()
+  const record = await loom.prepareMember({
+    team,
+    member,
+    workspace,
+    bridgeSessionId: start.childId,
+    bridgeProvider: llmSelection.provider,
+    bridgeModel: llmSelection.model,
+    ...(config.executionPrompt === undefined ? {} : { executionPrompt: config.executionPrompt }),
+  }).catch((error: unknown) => {
+    const detail = error instanceof Error ? error.message : String(error)
+    throw new Error(`agent-teams: could not prepare the Loom session for member "${member.name}": ${detail}`)
+  })
+  member.id = start.childId
+  member.loomSessionId = record.loomSessionId
+  if (usesManagedActivations(ctx.subagents)) member.runtimeSetup = { persona, toolFilter }
+}
+
+/**
  * Deliver one message to a member as its next FIFO turn. Best effort: a
  * failure (member gone or not continuable) is logged and reported as `false`
  * so the caller can decide (mailbox delivery still happened).
@@ -1209,6 +1293,9 @@ export async function deliverToMember(
  * @param childId - the member's durable child session id.
  */
 export function interruptMember(ctx: Context, captain: Agent, childId: string): void {
+  // A Loom turn runs in its own process group, detached from the child's turn;
+  // abort it first so the bridge turn cannot finish a killed conversation.
+  interruptLoomRun(childId)
   try {
     ctx.subagents.interrupt(brandedSessionId(childId), { kind: 'ancestor', agent: captain })
   } catch (error: unknown) {

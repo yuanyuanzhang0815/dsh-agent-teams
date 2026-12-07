@@ -14,6 +14,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import * as dshSession from '@deepseek-ai/dsh-session'
 import type { Session, SessionEvent, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import * as dshSubagent from '@deepseek-ai/dsh-subagent'
+import { interruptLoomRuns } from './loom/backend.ts'
 import { BUILTIN_DENY_TOOLS, resolveMemberToolFilter, type MemberToolFilter } from './tool-policies.ts'
 
 /**
@@ -786,6 +787,10 @@ export async function startMemberWithLenientFilter<T>(
 
 /** Targeted recursive cancellation renamed with the unified activation manager. */
 export async function drainMemberChildren(runtime: Context['subagents'], parent: Agent, ids: readonly SessionId[]): Promise<void> {
+  // A Loom member turn runs in a detached `loom exec` process group that the
+  // Harness tree cannot see; abort those first so a halted/removed member stops
+  // doing real work (and keeps the Loom session resumable for its next turn).
+  interruptLoomRuns(ids)
   const tree = treeBoundary(runtime)
   if (tree !== undefined) {
     const root = tree.rootOf.call(runtime, parent)
