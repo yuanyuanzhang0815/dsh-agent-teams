@@ -44,6 +44,81 @@ export interface TeamConsoleSnapshot {
     /** Last failure marker; the last successful rows remain visible. */
     readonly error: string | null;
 }
+/**
+ * Minimal session-list row needed to rebuild the console tree. It mirrors the
+ * public `SessionListState.byId` entry (`SessionSummary`), whose parent field
+ * is `parentId`; the manager-level `SessionListEntry.parentSessionId` spelling
+ * is accepted as a fallback so either shape can feed the builder.
+ */
+export interface ConsoleSessionSummary {
+    readonly id: string;
+    /** Public `SessionSummary` parent field. */
+    readonly parentId?: string;
+    /** `SessionListEntry` spelling, accepted as a tuple-level fallback. */
+    readonly parentSessionId?: string;
+    readonly title?: string;
+    readonly displayTitle?: string;
+    readonly running?: boolean;
+    readonly origin?: 'subagent';
+    readonly updatedAt?: number;
+    /** A blank subagent has no persisted transcript and cannot be opened. */
+    readonly blank?: boolean;
+}
+/** Narrow view of `ctx.sessions.list` used to rebuild the console tree. */
+export interface ConsoleSessionStore {
+    getSnapshot(): {
+        readonly byId: Readonly<Record<string, ConsoleSessionSummary>>;
+    };
+    subscribe(listener: () => void): () => void;
+}
+export type ConsoleNodeKind = 'captain' | 'member' | 'helper';
+export type ConsoleNodeStatus = 'running' | 'waiting' | 'completed';
+/** One row of the layered console tree. */
+export interface ConsoleSessionNode {
+    readonly sessionId: string;
+    readonly parentSessionId: string | null;
+    readonly kind: ConsoleNodeKind;
+    /** 0 = captain (team root), 1 = member, 2+ = helper nesting. */
+    readonly depth: number;
+    readonly name: string;
+    readonly role: string;
+    readonly status: ConsoleNodeStatus;
+    /** Member current task or helper title. */
+    readonly task: string;
+    /** Compact progress (`done/total`) or an empty string. */
+    readonly progress: string;
+    readonly openable: boolean;
+    readonly disabledReason: 'blank' | 'archived' | null;
+    readonly children: readonly ConsoleSessionNode[];
+}
+/** One team's captain → member → helper tree. */
+export interface ConsoleTeamTree {
+    readonly row: ConsoleTeamRow;
+    readonly captain: ConsoleSessionNode;
+    readonly memberCount: number;
+    readonly helperCount: number;
+}
+/** Collapse-store key of one team root row. */
+export declare function consoleTreeTeamKey(row: ConsoleTeamRow): string;
+/** Collapse-store key of one member/helper row (and its helper subtree). */
+export declare function consoleTreeMemberKey(row: ConsoleTeamRow, sessionId: string): string;
+/**
+ * Sessions that belong to one team: rows whose lineage reaches the captain or
+ * a roster member, direct children of either (the parent row itself may have
+ * been evicted), and subagent rows whose parent row is gone ("ghost parent").
+ * Ghost rows cannot be attributed by lineage, so they are kept and later
+ * promoted to the captain layer instead of being silently dropped. Rows that
+ * resolve to an unrelated root stay out, so ad-hoc and other-team subagents
+ * never leak into this tree.
+ */
+export declare function collectTeamSessions(row: ConsoleTeamRow, sessions: readonly ConsoleSessionSummary[]): readonly ConsoleSessionSummary[];
+/**
+ * Build one team's layered tree: captain → member → helper. Membership comes
+ * from the team snapshot, helpers from the real session parent links. Nodes
+ * whose parent cannot be resolved (missing row, cycle, orphan retained
+ * subagent) are promoted to the captain row instead of being dropped.
+ */
+export declare function buildConsoleTree(row: ConsoleTeamRow, sessions: readonly ConsoleSessionSummary[]): ConsoleTeamTree;
 /** Partial response applied by the console poller. */
 export interface ConsoleSnapshotUpdate {
     readonly live?: readonly ActivityTeam[];

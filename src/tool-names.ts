@@ -12,3 +12,10 @@ export const MEMBER_TOOL_NAMES: readonly string[] = [
 ]
 
 export const CAPTAIN_TOOL_NAMES = TEAM_TOOL_NAMES.filter(name => !MEMBER_TOOL_NAMES.includes(name))
+
+/**
+ * Private subcontract tool of a member. It is deliberately outside
+ * {@link TEAM_TOOL_NAMES}: helpers and the captain must never see it, and it is
+ * gated by `memberMaxDepth` rather than by the captain/member split.
+ */
+export const MEMBER_DELEGATE_TOOL_NAME = 'agent_teams_delegate'

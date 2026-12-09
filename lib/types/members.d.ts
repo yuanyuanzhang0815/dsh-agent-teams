@@ -15,7 +15,8 @@ import type { Context } from '@deepseek-ai/cordis';
 import { type Agent } from '@deepseek-ai/dsh-agent';
 import type { Session } from '@deepseek-ai/dsh-session';
 import { type SessionFormatBearer } from './harness-compat.ts';
-import type { MemberToolFilter } from './tool-policies.ts';
+import { type MemberToolFilter } from './tool-policies.ts';
+import { HelperBudget, type HelperLimits, type HelperRefusalKind, type HelperUsage } from './helpers.ts';
 import { type TeamMember, type TeamState, type TeamTask } from './types.ts';
 /** Persona snapshot of a profile protocol; the full text lives on team.json. */
 export declare const PERSONA_PROTOCOL_MAX_CHARS = 400;
@@ -296,6 +297,55 @@ export declare function delegationAdvisory(input: DelegationAdvisoryInput): stri
  *   declared is never silently removed.
  */
 export declare function spawnMember(ctx: Context, config: MemberRuntimeConfig, selections: MemberSelectionRuntime, llmSelection: MemberLlmSelection, captain: Agent, team: TeamState, member: TeamMember, stateDir: string, signal: AbortSignal, initialPrompt?: string, resolvedFilter?: MemberToolFilter, relaxableDeny?: readonly string[]): Promise<void>;
+/** Input of one private helper delegation; see {@link spawnHelper}. */
+export interface HelperDelegationInput {
+    /** Team the delegating member belongs to (read-only snapshot). */
+    readonly team: TeamState;
+    /** Durable name of the delegating member. */
+    readonly memberName: string;
+    /** Live agent of the delegating member; the helper is its child session. */
+    readonly parent: Agent;
+    /** Sub-work the helper must complete. */
+    readonly task: string;
+    /** Optional helper display name; a generated `helper-N` is used when absent. */
+    readonly label?: string;
+    /** Caller cancellation, forwarded to the start. */
+    readonly signal: AbortSignal;
+    /** Shared team helper budget. */
+    readonly budget: HelperBudget;
+    /** Resolved `memberMaxDepth` / `memberMaxHelpers` / `teamMaxHelpers`. */
+    readonly limits: HelperLimits;
+    /** Configured state directory (helper labels and budget keys only). */
+    readonly stateDir: string;
+}
+/**
+ * Outcome of one delegation attempt. A refusal is a value, not a throw: the
+ * member must be able to read the reason and keep working.
+ */
+export interface HelperDelegationResult {
+    readonly accepted: boolean;
+    /** Helper name the member refers to; empty on refusal. */
+    readonly helper: string;
+    /** Child session id of the helper; empty on refusal. */
+    readonly sessionId: string;
+    readonly refusal?: HelperRefusalKind;
+    readonly message: string;
+    readonly limits: HelperLimits;
+    readonly usage: HelperUsage;
+}
+/**
+ * Spawn one private helper for a member: a child session of the member that is
+ * admitted only after the depth and concurrency caps pass. The helper holds one
+ * budget slot until it settles, and is never written to team.json.
+ *
+ * The caller (the `agent_teams_delegate` tool) owns the lock and the member
+ * identity check; this function owns the budget, the filter, and the start.
+ * @param ctx - plugin context.
+ * @param config - member runtime knobs (provider, execution prompt, depth).
+ * @param input - team, delegating member, sub-work, budget and limits.
+ * @returns the accepted helper (name + child session) or a structured refusal.
+ */
+export declare function spawnHelper(ctx: Context, config: MemberRuntimeConfig, input: HelperDelegationInput): Promise<HelperDelegationResult>;
 /**
  * Deliver one message to a member as its next FIFO turn. Best effort: a
  * failure (member gone or not continuable) is logged and reported as `false`

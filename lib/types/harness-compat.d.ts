@@ -27,8 +27,16 @@ export interface MemberStartSpec {
     signal: AbortSignal;
 }
 export declare function usesManagedActivations(runtime: Context['subagents']): boolean;
+/**
+ * Start one member session.
+ *
+ * Managed activations also expose their settlement promise; the private helper
+ * path uses it to release its budget slot exactly when the helper settles.
+ * Callers that only need the session id can ignore `result`.
+ */
 export declare function startMember(runtime: Context['subagents'], spec: MemberStartSpec): Promise<{
     childId: SessionId;
+    result?: Promise<unknown>;
 }>;
 /**
  * Effective Host delegation budget, or undefined when this host cannot report

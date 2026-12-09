@@ -595,34 +595,6 @@
   white-space: nowrap;
 }
 
-/* Backend pill: tells a Loom member (bridge session + persistent loom-cli
-   session) apart from an ordinary DSH subagent. Same compact footprint as the
-   model pill, so the row still fits the 388px floater. */
-.memberBackend {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  max-width: 120px;
-  padding: 0 6px;
-  overflow: hidden;
-  box-sizing: border-box;
-  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-business-primary) 45%, transparent);
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent);
-  color: var(--dsw-alias-state-business-primary);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 9px;
-  font-weight: 600;
-  line-height: 15px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.memberLoomSession {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .captainState,
 .memberState {
   display: inline-flex;

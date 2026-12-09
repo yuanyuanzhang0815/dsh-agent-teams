@@ -170,10 +170,11 @@ dsh plugin --profile web add github:NanmiCoder/dsh-agent-teams
 - id: agent-teams
   config:
     stateDir: .agent-teams
-    memberBackend: dsh
     memberProvider: spawn
     memberModel: deepseek-v4
     memberMaxDepth: 0
+    memberMaxHelpers: 2
+    teamMaxHelpers: 8
     maxMembers: 8
     toolPolicies:
       researcher:
@@ -182,7 +183,7 @@ dsh plugin --profile web add github:NanmiCoder/dsh-agent-teams
         deny: [web_search]
 ```
 
-`memberMaxDepth` 默认 `0`，团队成员不能再创建子代理。它按**成员相对**计数：`1` 允许成员的直接子代理，运行时和代码工具调用同样受限。它不能超过宿主的绝对委派深度预算：成员本身已占用宿主委派深度 `1`，因此要放行一层后代，还必须把宿主设置 `subagent.maxDepth`（**Plugins → Subagent → Limits → “Maximum recursion depth”**，或 profile Cordis patch 中 `subagent` 条目的 `config.maxDepth`）调到至少 `2`。实际可用后代层数为 `min(memberMaxDepth, max(0, hostMaxDepth − memberDepth))`；委派工具若显式配置了自己的 `maxDepth`，以工具为准；宿主设置改动在下一次委派尝试时生效。宿主因深度拒绝成员委派时，工具结果会给出本次尝试深度、当前上限以及需要调整的设置。默认成员统一通过团队消息汇报，避免再走宿主消息重复通知队长。无任务成员不调用模型；任务分配开启独立轮次，纠正消息进入最近的模型步骤。消息投递与读取分别记录；移除和归档必须等成员分支及待处理输入清理完成后才报告成功。
+`memberMaxDepth` 默认 `0`，团队成员不能再创建嵌套会话。它按**成员相对**计数：`1` 允许成员的直接 helper，运行时和代码工具调用同样受限。成员在任何深度都不会保留宿主自带的 `subagent`、`subagent_fork`、`send_message`——这些通道绕过 helper 预算与隔离，所有委派必须走 `agent_teams_delegate`。这是权限边界：成员自行启动的原生子会话，以及任何位于成员之下但没有可解析标签的会话，一律按 helper 处理（只保留执行类工具），不会退化成普通会话。它不能超过宿主的绝对委派深度预算：成员本身已占用宿主委派深度 `1`，因此要放行一层后代，还必须把宿主设置 `subagent.maxDepth`（**Plugins → Subagent → Limits → “Maximum recursion depth”**，或 profile Cordis patch 中 `subagent` 条目的 `config.maxDepth`）调到至少 `2`。实际可用后代层数为 `min(memberMaxDepth, max(0, hostMaxDepth − memberDepth))`；委派工具若显式配置了自己的 `maxDepth`，以工具为准；宿主设置改动在下一次委派尝试时生效。宿主因深度拒绝成员委派时，工具结果会给出本次尝试深度、当前上限以及需要调整的设置。`memberMaxDepth` 大于 `0` 时，成员会额外获得 `agent_teams_delegate` 工具：它为自己已认领的任务派生一个**私有 helper 子会话**——这是分包，不是新成员。helper 不进入 `team.json` 的成员列表、不出现在队长看到的成员清单里、没有任何 `agent_teams_*` 工具、不保留任何原生嵌套工具、不能继续派生、只能把结果交回派生它的成员；成员自己整合产出并对队长负责。`memberMaxHelpers`（默认 `2`）限制单个成员同时持有的 helper 数，`teamMaxHelpers`（默认 `8`）限制全队总量；任一上限触顶时工具返回结构化结果（`accepted: false` 加原因与当前用量），不会打断成员回合。helper 结束、失败或取消后名额自动释放；helper 也占一层宿主委派深度。默认成员统一通过团队消息汇报，避免再走宿主消息重复通知队长。无任务成员不调用模型；任务分配开启独立轮次，纠正消息进入最近的模型步骤。消息投递与读取分别记录；移除和归档必须等成员分支及待处理输入清理完成后才报告成功。
 
 `toolPolicies` 是部署方配置：按 id 复用的成员工具策略。成员只能“按 id 选择”——`agent_teams_add_member` 的 `tool_policy`、内联 `plan` 的成员行，或 profile 成员行的 `tool_policy`。队长模型只能选择已声明的策略，不能提交原始 allow/deny 列表，也不能在运行时新建策略。
 
@@ -200,8 +201,6 @@ dsh plugin --profile web add github:NanmiCoder/dsh-agent-teams
 这里的 `memberProvider` 指子 Agent 的运行后端（`spawn` / `fork`），不是 LLM provider。跨 LLM provider 由 `agent_teams_add_member` 的可选 `provider` + `model` 参数表达；`memberModel` 只是所有成员的模型默认覆盖。成员沿用队长当前 provider/model 时会继承队长的思考强度；provider 或 model 任一改变时会自动使用目标模型的默认档。需要指定特定强度时，可传入可选的 `reasoning_effort` 参数（目标模型支持的档位 id，或 `"default"` 表示强制使用模型自身默认档）。
 
 `slashCommand: false` 可关闭确定性的 `/agent-teams` 激活面（slash 命令与手势边界），仅保留自然语言触发。
-
-`memberBackend: loom` 开启可选的 Loom 成员后端：成员仍保留同一个可续聊的 DSH 桥接会话（消息、中断、会话页不变），但真实回合跑在本机 `loom` CLI 的持久会话里，按 session id 续聊。桥接会话只应调用 `loom_exec`；Loom 侧用任务板 MCP 工具（`claim_task`、`update_task`、`send_message`、`status`），任务、attempt 与消息规则与普通成员一致。DSH 0.2.2 的 activation 路径会丢弃 `toolFilter`，插件因此在工具层拒绝桥接会话直调任务板（MCP token 路径放行）。默认关闭，需要已登录的 `loom`、同一时刻只支持一个 ADE、只影响切换后新加入的成员，且默认 `permissionMode: bypassPermissions` 以支持无人值守回合。详见[使用指南 → Loom 成员后端](./docs/usage.md#loom-成员后端可选)。
 
 ## 使用边界
 

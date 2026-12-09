@@ -5,6 +5,8 @@ import {
   CONSOLE_ARCHIVE_POLL_MS,
   CONSOLE_IDLE_POLL_MS,
   buildConsoleRows,
+  buildConsoleTree,
+  collectTeamSessions,
   createTeamConsoleState,
   startConsolePolling,
   teamRecordKey,
@@ -323,4 +325,166 @@ test('failed archive fetch stays in error state and retries on the next tick ins
   assert.deepEqual(scripted.published.at(-1), { archived: [archived] })
   assert.equal(scripted.statuses.at(-1), 'ready')
   scripted.poll.stop()
+})
+
+const collectIds = nodes => nodes.flatMap(node => [node.sessionId, ...collectIds(node.children)])
+
+function member(id, name, overrides = {}) {
+  return {
+    id,
+    name,
+    role: 'engineer',
+    activity: 'working',
+    progress: 0,
+    done: 0,
+    total: 1,
+    currentTask: `task-${id}`,
+    unread: 0,
+    ...overrides,
+  }
+}
+
+test('console tree nests helpers under members by real session parent links', () => {
+  const live = team('A', 'tree', { members: [member('member-a', 'Alice')] })
+  const row = { key: teamRecordKey(live), team: live, historic: false }
+  const sessions = [
+    { id: 'captain', running: true },
+    { id: 'member-a', parentId: 'captain', origin: 'subagent', displayTitle: 'Alice session', running: true },
+    { id: 'helper-1', parentId: 'member-a', origin: 'subagent', displayTitle: 'Researcher' },
+    { id: 'helper-2', parentSessionId: 'helper-1', origin: 'subagent', title: 'Nested helper' },
+    { id: 'other-captain', running: true },
+    { id: 'other-team', parentId: 'other-captain', origin: 'subagent', displayTitle: 'Other team helper' },
+  ]
+
+  const scoped = collectTeamSessions(row, sessions)
+  assert.deepEqual(scoped.map(session => session.id), ['member-a', 'helper-1', 'helper-2'])
+
+  const tree = buildConsoleTree(row, scoped)
+  assert.equal(tree.row, row)
+  assert.equal(tree.memberCount, 1)
+  assert.equal(tree.helperCount, 2)
+  assert.equal(tree.captain.kind, 'captain')
+  assert.equal(tree.captain.depth, 0)
+  assert.deepEqual(tree.captain.children.map(node => [node.sessionId, node.kind, node.depth]), [
+    ['member-a', 'member', 1],
+  ])
+  const memberNode = tree.captain.children[0]
+  assert.equal(memberNode.name, 'Alice')
+  assert.equal(memberNode.role, 'engineer')
+  assert.equal(memberNode.task, 'task-member-a')
+  assert.equal(memberNode.progress, '0/1')
+  assert.equal(memberNode.status, 'running')
+  assert.deepEqual(memberNode.children.map(node => [node.sessionId, node.kind, node.depth]), [
+    ['helper-1', 'helper', 2],
+  ])
+  assert.equal(memberNode.children[0].children[0].sessionId, 'helper-2')
+  assert.equal(memberNode.children[0].children[0].depth, 3)
+})
+
+test('console tree keeps ghost-parent helpers and promotes them through collection', () => {
+  const live = team('A', 'orphans', { members: [member('member-a', 'Alice')] })
+  const row = { key: teamRecordKey(live), team: live, historic: false }
+  const sessions = [
+    { id: 'captain', running: true },
+    { id: 'member-a', parentId: 'captain', origin: 'subagent', displayTitle: 'Alice session' },
+    { id: 'helper-1', parentId: 'member-a', origin: 'subagent', displayTitle: 'Kept helper' },
+    { id: 'orphan-1', parentId: 'ghost-member', origin: 'subagent', displayTitle: 'Orphan helper' },
+  ]
+  // The ghost-parent helper must reach the builder through the real
+  // collection path; no hand-injected session is allowed here.
+  const collected = collectTeamSessions(row, sessions)
+  assert.deepEqual(collected.map(session => session.id), ['member-a', 'helper-1', 'orphan-1'])
+  const tree = buildConsoleTree(row, collected)
+  assert.deepEqual(tree.captain.children.map(node => [node.sessionId, node.kind, node.depth]), [
+    ['member-a', 'member', 1],
+    ['orphan-1', 'helper', 1],
+  ])
+  assert.equal(tree.helperCount, 2)
+
+  // A subagent whose lineage resolves to an unrelated root stays out, so
+  // ghost handling never leaks other conversations into the team tree.
+  const noisy = buildConsoleTree(row, collectTeamSessions(row, [
+    ...sessions,
+    { id: 'plain', running: true },
+    { id: 'unrelated-helper', parentId: 'plain', origin: 'subagent', displayTitle: 'Unrelated' },
+  ]))
+  assert.ok(!collectIds(noisy.captain.children).includes('unrelated-helper'))
+  assert.ok(!collectIds(noisy.captain.children).includes('plain'))
+})
+
+test('console tree survives cycles without duplicates', () => {
+  const live = team('A', 'cyclic', { members: [member('member-a', 'Alice')] })
+  const row = { key: teamRecordKey(live), team: live, historic: false }
+  const sessions = [
+    { id: 'captain', running: true },
+    { id: 'cycle-a', parentId: 'cycle-b', origin: 'subagent', displayTitle: 'A' },
+    { id: 'cycle-b', parentId: 'cycle-a', origin: 'subagent', displayTitle: 'B' },
+  ]
+  const tree = buildConsoleTree(row, collectTeamSessions(row, sessions))
+  const ids = collectIds(tree.captain.children)
+  assert.deepEqual(ids, ['member-a', 'cycle-a', 'cycle-b'])
+  assert.equal(new Set(ids).size, ids.length)
+  assert.equal(tree.helperCount, 2)
+})
+
+test('console tree keeps multiple teams independent and preserves roster-only members', () => {
+  const liveA = team('A', 'a', { members: [member('member-a', 'Alice')] })
+  const liveB = team('B', 'b', { captainSessionId: 'captain-b', members: [member('member-b', 'Bob', { activity: 'idle', total: 0 })] })
+  const rowA = { key: teamRecordKey(liveA), team: liveA, historic: false }
+  const rowB = { key: teamRecordKey(liveB), team: liveB, historic: false }
+  const sessions = [
+    { id: 'captain', running: true },
+    { id: 'captain-b', running: true },
+    { id: 'member-a', parentId: 'captain', origin: 'subagent', displayTitle: 'Alice session' },
+    { id: 'helper-a', parentId: 'member-a', origin: 'subagent', displayTitle: 'Alice helper' },
+    { id: 'member-b', parentId: 'captain-b', origin: 'subagent', displayTitle: 'Bob session' },
+    { id: 'helper-b', parentId: 'member-b', origin: 'subagent', displayTitle: 'Bob helper' },
+  ]
+  const treeA = buildConsoleTree(rowA, collectTeamSessions(rowA, sessions))
+  const treeB = buildConsoleTree(rowB, collectTeamSessions(rowB, sessions))
+  assert.deepEqual(treeA.captain.children.map(node => node.sessionId), ['member-a'])
+  assert.deepEqual(treeA.captain.children[0].children.map(node => node.sessionId), ['helper-a'])
+  assert.deepEqual(treeB.captain.children.map(node => node.sessionId), ['member-b'])
+  assert.deepEqual(treeB.captain.children[0].children.map(node => node.sessionId), ['helper-b'])
+  assert.equal(treeA.helperCount, 1)
+  assert.equal(treeB.helperCount, 1)
+
+  // A roster member whose session row is gone still renders (so a retained
+  // helper cannot silently drop it), and a blank helper is disabled.
+  const rosterOnly = buildConsoleTree(rowA, [
+    { id: 'helper-orphan', parentId: 'member-a', origin: 'subagent', displayTitle: 'Retained', blank: true },
+  ])
+  const alice = rosterOnly.captain.children.find(node => node.sessionId === 'member-a')
+  assert.ok(alice)
+  assert.equal(alice.openable, true)
+  const helper = alice.children.find(node => node.sessionId === 'helper-orphan')
+  assert.equal(helper.kind, 'helper')
+  assert.equal(helper.openable, false)
+  assert.equal(helper.disabledReason, 'blank')
+})
+
+test('console tree reports waiting and completed member states', () => {
+  const staged = team('A', 'staged', {
+    phase: 'staged',
+    members: [member('member-a', 'Alice', { activity: 'idle', total: 0 })],
+  })
+  const row = { key: teamRecordKey(staged), team: staged, historic: false }
+  const tree = buildConsoleTree(row, [])
+  assert.equal(tree.captain.status, 'waiting')
+  assert.equal(tree.captain.children[0].status, 'waiting')
+
+  const finishedTasks = [{
+    id: 't1', subject: 'Done', status: 'completed', state: 'completed',
+    assignee: 'Alice', dependencies: [], depth: 0,
+  }]
+  const archived = team('A', 'old', {
+    members: [member('member-a', 'Alice', { activity: 'idle', status: 'removed' })],
+    tasks: finishedTasks,
+  })
+  const archivedTree = buildConsoleTree(
+    { key: teamRecordKey(archived), team: archived, historic: true },
+    [],
+  )
+  assert.equal(archivedTree.captain.status, 'completed')
+  assert.equal(archivedTree.captain.children[0].status, 'completed')
 })

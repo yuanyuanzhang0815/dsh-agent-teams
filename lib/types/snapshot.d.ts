@@ -27,15 +27,6 @@ export interface TeamActivityMember {
     readonly total: number;
     readonly currentTask: string;
     readonly unread: number;
-    /**
-     * Execution backend this member runs on. `dsh` spawns the member as a DSH
-     * subagent; `loom` keeps the same DSH bridge session while the real work
-     * runs in a persistent loom-cli session. Projected from team state so the
-     * panel never guesses from model names.
-     */
-    readonly backend: 'dsh' | 'loom';
-    /** Loom session behind the bridge session; loom backend only. */
-    readonly loomSessionId?: string;
 }
 /** One task row of the activity snapshot. */
 export interface TeamActivityTask {
@@ -78,10 +69,6 @@ export interface TeamActivitySnapshot {
     readonly tasks: readonly TeamActivityTask[];
     readonly messageCount: number;
     readonly captainInbox: readonly TeamActivityMessage[];
-    /** Team-wide member backend, so a staged or empty roster still renders it. */
-    readonly memberBackend: 'dsh' | 'loom';
-    /** Loom model hint of this team, when it uses the loom backend. */
-    readonly loomModel?: string;
     /** Present when the snapshot could audit the workspace bytes. */
     readonly loopState?: string;
     readonly deliverable?: boolean;

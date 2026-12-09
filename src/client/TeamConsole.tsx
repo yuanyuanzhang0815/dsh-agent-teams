@@ -4,13 +4,22 @@ import { useEffect, useState, useSyncExternalStore } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { ConsoleReturnTarget, ConsoleReturnTargetStore } from './session-navigation.ts'
-import type { TeamConsoleStore } from './team-console-state.ts'
+import type {
+  ConsoleSessionStore,
+  ConsoleSessionSummary,
+  TeamConsoleStore,
+} from './team-console-state.ts'
 import type { AgentTeamsTranslate } from './locales.ts'
 import { TeamSection } from './ActivityPanel.tsx'
-import { TeamList, WorkspaceFilter, consoleWorkspaceLabel } from './TeamList.tsx'
+import { WorkspaceFilter, consoleWorkspaceLabel } from './TeamList.tsx'
+import { SessionTree } from './SessionTree.tsx'
 import { IconPanelLeftOutline16, IconWarningOutline16 } from './icons.tsx'
 import { LEAD_ART } from './artwork.ts'
-import { startConsolePolling } from './team-console-state.ts'
+import {
+  buildConsoleTree,
+  collectTeamSessions,
+  startConsolePolling,
+} from './team-console-state.ts'
 import css from './TeamConsole.module.css'
 
 /** Sidebar list id and main-panel key; they must stay identical. */
@@ -18,6 +27,8 @@ export const CONSOLE_PANEL_ID = 'agent-teams-console'
 
 export interface TeamConsoleInjected {
   readonly state: TeamConsoleStore
+  /** Session lineage source (`ctx.sessions.list`) for member/helper nesting. */
+  readonly sessions: ConsoleSessionStore
   readonly openMember: (parentId: SessionId, childId: SessionId, teamKey: string) => void
   readonly navigation: ConsoleReturnTargetStore
 }
@@ -53,9 +64,10 @@ function ConsoleLoading({ t }: { readonly t: AgentTeamsTranslate }) {
  * while the main key is selected and the document is visible, and every
  * controller is stopped on cleanup, panel switch, or unmount.
  */
-export function TeamConsole({ state, openMember, navigation, usePanelInfo, t }: TeamConsoleProps) {
+export function TeamConsole({ state, sessions, openMember, navigation, usePanelInfo, t }: TeamConsoleProps) {
   const active = usePanelInfo((info) => info.activePanelId === CONSOLE_PANEL_ID)
   const snapshot = useSyncExternalStore(state.subscribe, state.getSnapshot, state.getSnapshot)
+  const sessionSnapshot = useSyncExternalStore(sessions.subscribe, sessions.getSnapshot, sessions.getSnapshot)
   const [retry, setRetry] = useState(0)
   const [pageVisible, setPageVisible] = useState(() => (
     typeof document === 'undefined' || document.visibilityState !== 'hidden'
@@ -93,6 +105,17 @@ export function TeamConsole({ state, openMember, navigation, usePanelInfo, t }: 
     ? snapshot.rows
     : snapshot.rows.filter((row) => row.team.workspace === snapshot.workspaceFilter)
   const selected = visibleRows.find((row) => row.key === snapshot.selectedKey)
+  const sessionRows: readonly ConsoleSessionSummary[] = Object.values(sessionSnapshot.byId).map((session) => ({
+    id: session.id,
+    parentId: session.parentId,
+    title: session.title,
+    displayTitle: session.displayTitle,
+    running: session.running,
+    origin: session.origin,
+    updatedAt: session.updatedAt,
+    blank: session.blank,
+  }))
+  const trees = visibleRows.map((row) => buildConsoleTree(row, collectTeamSessions(row, sessionRows)))
   const statusLabel = snapshot.status === 'loading'
     ? t('console.loading')
     : snapshot.status === 'error'
@@ -140,10 +163,11 @@ export function TeamConsole({ state, openMember, navigation, usePanelInfo, t }: 
             t={t}
           />
           {visibleRows.length > 0 && (
-            <TeamList
-              rows={visibleRows}
+            <SessionTree
+              trees={trees}
               selectedKey={snapshot.selectedKey}
               onSelect={(key) => { state.selectTeam(key) }}
+              onOpen={(parentId, childId, teamKey) => { openMember(parentId, childId, teamKey) }}
               t={t}
             />
           )}

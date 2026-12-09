@@ -3,6 +3,8 @@ import type { ConsoleTeamRow } from './team-console-state.ts';
 import type { AgentTeamsTranslate } from './locales.ts';
 /** Display a workspace title without conflating an empty title with "all". */
 export declare function consoleWorkspaceLabel(workspace: string, t: AgentTeamsTranslate): string;
+export declare function teamStatusLabel(row: ConsoleTeamRow, t: AgentTeamsTranslate): string;
+export declare function statusTone(row: ConsoleTeamRow): 'history' | 'halted' | 'planning' | 'running';
 /** Group rows by workspace while retaining the host's live-then-archive order. */
 export declare function groupConsoleRows(rows: readonly ConsoleTeamRow[]): readonly {
     readonly workspace: string;

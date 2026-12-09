@@ -162,6 +162,7 @@ export function apply(ctx: ClientContext): void {
       locale: AGENT_TEAMS_LOCALE_NAMESPACE,
       inject: (): TeamConsoleInjected => ({
         state: consoleState,
+        sessions: ctx.sessions.list,
         openMember: openConsoleMember,
         navigation: consoleNavigation,
       }),

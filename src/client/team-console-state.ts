@@ -50,6 +50,279 @@ export interface TeamConsoleSnapshot {
   readonly error: string | null
 }
 
+/**
+ * Minimal session-list row needed to rebuild the console tree. It mirrors the
+ * public `SessionListState.byId` entry (`SessionSummary`), whose parent field
+ * is `parentId`; the manager-level `SessionListEntry.parentSessionId` spelling
+ * is accepted as a fallback so either shape can feed the builder.
+ */
+export interface ConsoleSessionSummary {
+  readonly id: string
+  /** Public `SessionSummary` parent field. */
+  readonly parentId?: string
+  /** `SessionListEntry` spelling, accepted as a tuple-level fallback. */
+  readonly parentSessionId?: string
+  readonly title?: string
+  readonly displayTitle?: string
+  readonly running?: boolean
+  readonly origin?: 'subagent'
+  readonly updatedAt?: number
+  /** A blank subagent has no persisted transcript and cannot be opened. */
+  readonly blank?: boolean
+}
+
+/** Narrow view of `ctx.sessions.list` used to rebuild the console tree. */
+export interface ConsoleSessionStore {
+  getSnapshot(): { readonly byId: Readonly<Record<string, ConsoleSessionSummary>> }
+  subscribe(listener: () => void): () => void
+}
+
+export type ConsoleNodeKind = 'captain' | 'member' | 'helper'
+export type ConsoleNodeStatus = 'running' | 'waiting' | 'completed'
+
+/** One row of the layered console tree. */
+export interface ConsoleSessionNode {
+  readonly sessionId: string
+  readonly parentSessionId: string | null
+  readonly kind: ConsoleNodeKind
+  /** 0 = captain (team root), 1 = member, 2+ = helper nesting. */
+  readonly depth: number
+  readonly name: string
+  readonly role: string
+  readonly status: ConsoleNodeStatus
+  /** Member current task or helper title. */
+  readonly task: string
+  /** Compact progress (`done/total`) or an empty string. */
+  readonly progress: string
+  readonly openable: boolean
+  readonly disabledReason: 'blank' | 'archived' | null
+  readonly children: readonly ConsoleSessionNode[]
+}
+
+/** One team's captain → member → helper tree. */
+export interface ConsoleTeamTree {
+  readonly row: ConsoleTeamRow
+  readonly captain: ConsoleSessionNode
+  readonly memberCount: number
+  readonly helperCount: number
+}
+
+/** Collapse-store key of one team root row. */
+export function consoleTreeTeamKey(row: ConsoleTeamRow): string {
+  return `team:${row.key}`
+}
+
+/** Collapse-store key of one member/helper row (and its helper subtree). */
+export function consoleTreeMemberKey(row: ConsoleTeamRow, sessionId: string): string {
+  return `member:${row.key}:${sessionId}`
+}
+
+function sessionParent(session: ConsoleSessionSummary): string | undefined {
+  return session.parentId ?? session.parentSessionId
+}
+
+function sessionTitle(session: ConsoleSessionSummary): string {
+  const display = session.displayTitle?.trim()
+  if (display !== undefined && display !== '') return display
+  const title = session.title?.trim()
+  if (title !== undefined && title !== '') return title
+  return session.id
+}
+
+/**
+ * Sessions that belong to one team: rows whose lineage reaches the captain or
+ * a roster member, direct children of either (the parent row itself may have
+ * been evicted), and subagent rows whose parent row is gone ("ghost parent").
+ * Ghost rows cannot be attributed by lineage, so they are kept and later
+ * promoted to the captain layer instead of being silently dropped. Rows that
+ * resolve to an unrelated root stay out, so ad-hoc and other-team subagents
+ * never leak into this tree.
+ */
+export function collectTeamSessions(
+  row: ConsoleTeamRow,
+  sessions: readonly ConsoleSessionSummary[],
+): readonly ConsoleSessionSummary[] {
+  const captainId = row.team.captainSessionId
+  const byId = new Map<string, ConsoleSessionSummary>()
+  for (const session of sessions) byId.set(session.id, session)
+  const memberIds = new Set(row.team.members.map(member => member.id).filter(id => id !== ''))
+  const included = new Set<string>()
+  for (const session of sessions) {
+    if (session.id === captainId) continue
+    if (memberIds.has(session.id)) {
+      included.add(session.id)
+      continue
+    }
+    let current = session
+    const walked = new Set<string>([session.id])
+    let belongs = false
+    let unresolved = false
+    while (true) {
+      const parentId = sessionParent(current)
+      if (parentId === undefined || parentId === '') break
+      // A roster member (or the captain) is authoritative even when its own
+      // session row is missing from the list.
+      if (parentId === captainId || memberIds.has(parentId)) {
+        belongs = true
+        break
+      }
+      const parent = byId.get(parentId)
+      if (parent === undefined) {
+        // Ghost parent: the lineage is broken, but the helper is still here.
+        unresolved = true
+        break
+      }
+      if (walked.has(parent.id)) {
+        // Cycle: keep both ends and let the tree builder fail soft.
+        unresolved = true
+        break
+      }
+      walked.add(parent.id)
+      current = parent
+    }
+    if (belongs || (unresolved && session.origin === 'subagent')) included.add(session.id)
+  }
+  return sessions.filter(session => session.id !== captainId && included.has(session.id))
+}
+
+function memberNodeStatus(row: ConsoleTeamRow, member: ActivityTeam['members'][number]): ConsoleNodeStatus {
+  if (member.activity === 'working') return 'running'
+  if (row.historic || row.team.halted === true) return 'completed'
+  const assigned = row.team.tasks.filter(task => task.assignee === member.name)
+  if (assigned.length > 0 && assigned.every(task => task.state === 'completed' || task.status === 'completed')) {
+    return 'completed'
+  }
+  return 'waiting'
+}
+
+function captainNodeStatus(row: ConsoleTeamRow): ConsoleNodeStatus {
+  if (row.historic || row.team.halted === true) return 'completed'
+  return row.team.phase === 'running' ? 'running' : 'waiting'
+}
+
+/**
+ * Build one team's layered tree: captain → member → helper. Membership comes
+ * from the team snapshot, helpers from the real session parent links. Nodes
+ * whose parent cannot be resolved (missing row, cycle, orphan retained
+ * subagent) are promoted to the captain row instead of being dropped.
+ */
+export function buildConsoleTree(
+  row: ConsoleTeamRow,
+  sessions: readonly ConsoleSessionSummary[],
+): ConsoleTeamTree {
+  const captainId = row.team.captainSessionId
+  const memberIds = new Set(row.team.members.map(member => member.id).filter(id => id !== ''))
+  const childrenOf = new Map<string, ConsoleSessionSummary[]>()
+  for (const session of sessions) {
+    const parentId = sessionParent(session)
+    if (parentId === undefined || parentId === '' || parentId === session.id) continue
+    const bucket = childrenOf.get(parentId)
+    if (bucket !== undefined) bucket.push(session)
+    else childrenOf.set(parentId, [session])
+  }
+
+  const visited = new Set<string>([captainId])
+  for (const id of memberIds) visited.add(id)
+
+  const helperNode = (session: ConsoleSessionSummary, depth: number): ConsoleSessionNode => {
+    visited.add(session.id)
+    const children = (childrenOf.get(session.id) ?? [])
+      .filter(child => !visited.has(child.id))
+      .map(child => helperNode(child, depth + 1))
+    return {
+      sessionId: session.id,
+      parentSessionId: sessionParent(session) ?? null,
+      kind: 'helper',
+      depth,
+      name: sessionTitle(session),
+      role: '',
+      status: session.running === true ? 'running' : 'completed',
+      task: '',
+      progress: '',
+      openable: session.blank !== true,
+      disabledReason: session.blank === true ? 'blank' : null,
+      children,
+    }
+  }
+
+  const attachedHelpers = (parentId: string): readonly ConsoleSessionNode[] =>
+    (childrenOf.get(parentId) ?? [])
+      .filter(child => !visited.has(child.id))
+      .map(child => helperNode(child, 2))
+
+  const members: ConsoleSessionNode[] = row.team.members.map(member => {
+    const children = member.id === '' ? [] : attachedHelpers(member.id)
+    return {
+      sessionId: member.id,
+      parentSessionId: captainId,
+      kind: 'member',
+      depth: 1,
+      name: member.name !== '' ? member.name : member.role !== '' ? member.role : member.id,
+      role: member.role,
+      status: memberNodeStatus(row, member),
+      task: member.currentTask,
+      progress: member.total > 0 ? `${member.done}/${member.total}` : '',
+      openable: member.id !== '',
+      disabledReason: member.id === '' ? 'archived' : null,
+      children,
+    }
+  })
+
+  // A live subagent directly under the captain that the snapshot has not
+  // projected as a member yet still belongs in the tree.
+  const sessionMembers: ConsoleSessionNode[] = []
+  for (const session of sessions) {
+    if (session.id === captainId || visited.has(session.id) || sessionParent(session) !== captainId) continue
+    visited.add(session.id)
+    const children = attachedHelpers(session.id)
+    sessionMembers.push({
+      sessionId: session.id,
+      parentSessionId: captainId,
+      kind: 'member',
+      depth: 1,
+      name: sessionTitle(session),
+      role: '',
+      status: session.running === true ? 'running' : 'completed',
+      task: '',
+      progress: '',
+      openable: session.blank !== true,
+      disabledReason: session.blank === true ? 'blank' : null,
+      children,
+    })
+  }
+
+  // Unresolved leftovers are promoted to the captain row (never dropped).
+  const orphans: ConsoleSessionNode[] = []
+  for (const session of sessions) {
+    if (visited.has(session.id) || session.id === captainId) continue
+    orphans.push(helperNode(session, 1))
+  }
+
+  const children = [...members, ...sessionMembers, ...orphans]
+  const countHelpers = (nodes: readonly ConsoleSessionNode[]): number =>
+    nodes.reduce((total, node) => total + (node.kind === 'helper' ? 1 : 0) + countHelpers(node.children), 0)
+  const captain: ConsoleSessionNode = {
+    sessionId: captainId,
+    parentSessionId: null,
+    kind: 'captain',
+    depth: 0,
+    name: row.team.name,
+    role: '',
+    status: captainNodeStatus(row),
+    task: '',
+    progress: '',
+    openable: true,
+    disabledReason: null,
+    children,
+  }
+  return {
+    row,
+    captain,
+    memberCount: members.length + sessionMembers.length,
+    helperCount: countHelpers(children),
+  }
+}
+
 /** Partial response applied by the console poller. */
 export interface ConsoleSnapshotUpdate {
   readonly live?: readonly ActivityTeam[]

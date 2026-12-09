@@ -20,7 +20,6 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import type { SessionId } from '@deepseek-ai/dsh-session'
 import z from '@deepseek-ai/schemastery'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 // Declaration merges make ctx.subagents and ctx.systemPrompt visible.
@@ -40,15 +39,12 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { collectArchivedTeamsActivity, collectTeamsActivity } from './snapshot.ts'
 import { findTeamByCaptain, findTeamByParticipant } from './state.ts'
-import { callBoardToolFor, clearBoardServer, installBoardServer, type BoardServer } from './loom/board.ts'
 import { leadIdentityOfAsync } from './lineage.ts'
 import { formatProfilesForPrompt, type TeamProfileConfig } from './profiles.ts'
 import { parseToolPolicies, type MemberToolPolicy } from './tool-policies.ts'
 import { installTeamCapabilities } from './capabilities.ts'
 import { agentTeamsSource, observedSessionFormatVersion } from './harness-compat.ts'
 import { TEAM_TOOL_NAMES } from './tool-names.ts'
-import { DEFAULT_LOOM_PERMISSION_MODE, installLoomRuntime, type LoomRuntimeOptions } from './loom/backend.ts'
-import { registerLoomExecTool } from './loom/tool.ts'
 
 import { authenticatedWebRoutes, readJsonRequest, RequestBodyError, writeJsonWithEtag, type BrowserRequestGate, type WebRouteHost } from './web-routes.ts'
 
@@ -98,6 +94,18 @@ export interface Config {
    * least 2 as well.
    */
   memberMaxDepth?: number
+  /**
+   * Concurrent private helpers one member may hold (default `2`). Helpers are
+   * a member's own subcontract: they are never team members, never appear in
+   * the roster, and hold no `agent_teams_*` tools.
+   */
+  memberMaxHelpers?: number
+  /**
+   * Concurrent private helpers the whole team may hold (default `8`). A
+   * delegation request over any cap returns a structured refusal instead of
+   * failing the member's turn.
+   */
+  teamMaxHelpers?: number
   /** Team size cap in members (default `8`). */
   maxMembers?: number
   /** Named multi-role team profiles. */
@@ -120,36 +128,6 @@ export interface Config {
    * Disable to keep the natural-language trigger as the only entry point.
    */
   slashCommand?: boolean
-  /**
-   * Default member execution backend. `dsh` (default) keeps ordinary
-   * continuable subagent members. `loom` gives every member a DSH bridge
-   * session that forwards each message to a persistent local `loom` CLI
-   * session through `loom_exec`. A team may also opt in on its own via
-   * `team.memberBackend` while this default stays `dsh`.
-   */
-  memberBackend?: 'dsh' | 'loom'
-  /**
-   * Loom backend settings. Only used by teams running on `loom`; a team's own
-   * `loom` block overrides these per team.
-   */
-  loom?: {
-    /** `loom` executable path or PATH name (default `loom`). */
-    executable?: string
-    /** Loom model hint (`--model`); missing keeps the ADE's own route. */
-    model?: string
-    /**
-     * `--permission-mode` (default `bypassPermissions`). Member turns run
-     * unattended, so a mode that waits for approval would stall the turn; that
-     * also means a Loom member may execute any command the operator's account
-     * can run without a prompt. Set `default` or `acceptEdits` to require
-     * approvals.
-     */
-    permissionMode?: 'default' | 'acceptEdits' | 'bypassPermissions'
-    /** Per-turn wall-clock budget in milliseconds (default 30 minutes). */
-    turnTimeoutMs?: number
-    /** Result text cap returned to the bridge model (default 60000 chars). */
-    maxResultChars?: number
-  }
 }
 
 // `z.object()` has an implicit `{}` default in Schemastery.  Fallback routes
@@ -168,19 +146,6 @@ const toolPolicyConfig = z.union([
   z.object({ allow: z.array(z.string()).min(1).required(), deny: z.const(undefined) }),
   z.object({ allow: z.const(undefined), deny: z.array(z.string()).min(1).required() }),
   z.object({ allow: z.array(z.string()).min(1).required(), deny: z.array(z.string()).min(1).required() }),
-])
-
-// Optional nested Loom settings: same Schemastery trap as the routes above —
-// model the absent case explicitly so a missing block is not validated as `{}`.
-const loomConfig = z.union([
-  z.object({
-    executable: z.string(),
-    model: z.string(),
-    permissionMode: z.union([z.const('default'), z.const('acceptEdits'), z.const('bypassPermissions')]),
-    turnTimeoutMs: z.natural().min(1),
-    maxResultChars: z.natural().min(1),
-  }),
-  z.const(undefined),
 ])
 
 export const Config: z<Config> = z.object({
@@ -224,11 +189,11 @@ export const Config: z<Config> = z.object({
   })).default({}),
   toolPolicies: z.dict(toolPolicyConfig).default({}),
   memberMaxDepth: z.natural().default(0),
+  memberMaxHelpers: z.natural().default(2),
+  teamMaxHelpers: z.natural().default(8),
   maxMembers: z.natural().min(1).default(8),
   promptSectionOrder: z.natural().default(117),
   slashCommand: z.boolean().default(true),
-  memberBackend: z.union([z.const('dsh'), z.const('loom')]).default('dsh'),
-  loom: loomConfig,
 })
 
 /** The model-facing usage policy: when and how to drive AgentTeams. */
@@ -256,6 +221,8 @@ export function apply(ctx: Context, config: Config): void {
     executionPrompt: config.executionPrompt,
     fallback: config.fallback,
     memberMaxDepth: config.memberMaxDepth ?? 0,
+    memberMaxHelpers: config.memberMaxHelpers ?? 2,
+    teamMaxHelpers: config.teamMaxHelpers ?? 8,
     maxMembers: config.maxMembers ?? 8,
     profiles: config.profiles ?? {},
     // Owner configuration is validated once, at mount: an empty or malformed
@@ -269,65 +236,12 @@ export function apply(ctx: Context, config: Config): void {
   // member spawn (`spawnMember`), the earliest point the provider list is
   // settled, rather than here.
 
-  // Optional Loom member backend. One runtime per mount owns `loom_exec`, the
-  // live-turn registry an interrupt kills, and the boot sweep for process groups
-  // left behind by a previous host. It is installed even when the plugin default
-  // stays `dsh`, because a single team may opt in on its own.
-  const memberBackend = config.memberBackend ?? 'dsh'
-  const loomOptions: LoomRuntimeOptions = {
-    stateDir: resolved.stateDir,
-    memberBackend,
-    executable: config.loom?.executable ?? 'loom',
-    // Explicit product decision: unattended member turns must never stall on an
-    // approval prompt. See the Config doc for the risk this accepts.
-    permissionMode: config.loom?.permissionMode ?? DEFAULT_LOOM_PERMISSION_MODE,
-    turnTimeoutMs: config.loom?.turnTimeoutMs ?? 1_800_000,
-    maxResultChars: config.loom?.maxResultChars ?? 60_000,
-    ...(config.loom?.model === undefined ? {} : { model: config.loom.model }),
-  }
-  const loomRuntime = installLoomRuntime(loomOptions, {
-    warn: (message: string) => { ctx.logger.warn(message) },
-    info: (message: string) => { ctx.logger.info(message) },
-  }, process.cwd())
-  ctx.effect(() => () => loomRuntime.dispose(), 'agent-teams: Loom runtime')
-  ctx.effect(
-    () => registerLoomExecTool(ctx, { stateDir: resolved.stateDir, memberBackend }),
-    'agent-teams: loom_exec',
-  )
-
   const agentTeamsRuntime = registerAgentTeamsTools(ctx, resolved)
-
-  // The Loom session runs in its own process and cannot see this host's team
-  // state. Its MCP bridge therefore posts to a loopback endpoint that
-  // re-authenticates the member token and then runs the very same tool bodies
-  // the DSH member tools use, so identity, attempt ids and locks stay single.
-  ctx.effect(() => {
-    let board: BoardServer | undefined
-    let disposed = false
-    void installBoardServer({
-      resolveAgent: bridgeSessionId => ctx.agents.get(bridgeSessionId as SessionId),
-      callTool: (tool, caller, args, signal) => callBoardToolFor(ctx, resolved.stateDir, tool, caller, args, signal),
-      logger: { warn: (message: string) => { ctx.logger.warn(message) } },
-    }).then(installed => {
-      if (disposed) {
-        void installed.close()
-        return
-      }
-      board = installed
-      ctx.logger.info(`agent-teams: team board bridge listening on ${installed.url}`)
-    }).catch((error: unknown) => {
-      ctx.logger.warn(`agent-teams: the team board bridge is unavailable: ${error instanceof Error ? error.message : String(error)}`)
-    })
-    return () => {
-      disposed = true
-      clearBoardServer()
-      if (board !== undefined) void board.close()
-    }
-  }, 'agent-teams: Loom board bridge')
   installTeamCapabilities(ctx, {
     stateDir: resolved.stateDir,
     isPendingMember: agentTeamsRuntime.isPendingMember,
     order: config.promptSectionOrder,
+    memberMaxDepth: resolved.memberMaxDepth,
     // Keep the bounded profile directory available without extra tool calls.
     // installTeamCapabilities snapshots this once; no business state rewrites it.
     captainPrompt: () => usageSectionText(TEAM_TOOL_NAMES.join(', '), formatProfilesForPrompt(config.profiles)),
@@ -637,4 +551,3 @@ export function apply(ctx: Context, config: Config): void {
     }
   })
 }
-

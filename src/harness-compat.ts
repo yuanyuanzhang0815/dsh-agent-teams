@@ -14,7 +14,6 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import * as dshSession from '@deepseek-ai/dsh-session'
 import type { Session, SessionEvent, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import * as dshSubagent from '@deepseek-ai/dsh-subagent'
-import { interruptLoomRuns } from './loom/backend.ts'
 import { BUILTIN_DENY_TOOLS, resolveMemberToolFilter, type MemberToolFilter } from './tool-policies.ts'
 
 /**
@@ -148,7 +147,14 @@ export function usesManagedActivations(runtime: Context['subagents']): boolean {
   return typeof (runtime as unknown as CreationBoundary).startActivation === 'function'
 }
 
-export async function startMember(runtime: Context['subagents'], spec: MemberStartSpec): Promise<{ childId: SessionId }> {
+/**
+ * Start one member session.
+ *
+ * Managed activations also expose their settlement promise; the private helper
+ * path uses it to release its budget slot exactly when the helper settles.
+ * Callers that only need the session id can ignore `result`.
+ */
+export async function startMember(runtime: Context['subagents'], spec: MemberStartSpec): Promise<{ childId: SessionId; result?: Promise<unknown> }> {
   const host = runtime as unknown as CreationBoundary
   if (typeof host.startActivation === 'function') {
     const { persona: _persona, toolFilter: _filter, ...request } = spec.request
@@ -158,7 +164,7 @@ export async function startMember(runtime: Context['subagents'], spec: MemberSta
     // Preserve native settlement as the missing-report/error fallback on both
     // fresh and resumed activations. mailbox.ts deduplicates successful reports.
     void activation.result.catch(() => undefined)
-    return activation
+    return { childId: activation.childId, result: activation.result }
   }
   if (typeof host.startContinuable !== 'function') return unsupported('missing member creation API')
   return host.startContinuable.call(runtime, spec)
@@ -787,10 +793,6 @@ export async function startMemberWithLenientFilter<T>(
 
 /** Targeted recursive cancellation renamed with the unified activation manager. */
 export async function drainMemberChildren(runtime: Context['subagents'], parent: Agent, ids: readonly SessionId[]): Promise<void> {
-  // A Loom member turn runs in a detached `loom exec` process group that the
-  // Harness tree cannot see; abort those first so a halted/removed member stops
-  // doing real work (and keeps the Loom session resumable for its next turn).
-  interruptLoomRuns(ids)
   const tree = treeBoundary(runtime)
   if (tree !== undefined) {
     const root = tree.rootOf.call(runtime, parent)

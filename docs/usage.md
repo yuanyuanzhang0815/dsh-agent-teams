@@ -58,6 +58,7 @@
 | `agent_teams_amend_task` | 队长专属：改写非终态质量任务的 objective/acceptance/verify/inScope/outOfScope（合同本身写错导致无法诚实完成时）；写入 revisions ledger，审查通过后冻结。成员不可用 |
 | `agent_teams_send_message` | 任意成员→任意成员/队长：消息直达对方邮箱并唤醒对方（无队长转发；拒绝冒名 `from`） |
 | `agent_teams_status` | 团队全景：kind/round/verdict、coverage matrix、escalated、halt/resume 状态 |
+| `agent_teams_delegate` | 成员专属：为自己已认领的任务派生私有 helper（需 `memberMaxDepth ≥ 1`）。helper 不是团队成员、不进入 `team.json`、没有 `agent_teams_*` 工具、不能再派生；超限返回结构化拒绝 |
 | `agent_teams_resume` | 显式恢复 halted 团队，必须带非空 reason；不重建已取消任务 |
 | `agent_teams_delete` | 结束团队：打断成员，团队目录**归档保留**（任务与依赖图、邮箱完整留存） |
 
@@ -74,6 +75,8 @@
     memberProvider: spawn         # 子代理运行后端（spawn / fork），不是 LLM provider
     memberModel: deepseek-v4      # 可选：成员模型覆盖
     memberMaxDepth: 1             # 成员相对委派上限（0=禁止，1=成员的直接子代理）；还需宿主 subagent.maxDepth ≥ 成员深度+1
+    memberMaxHelpers: 2           # 单个成员并发的私有 helper 上限（需 memberMaxDepth ≥ 1）
+    teamMaxHelpers: 8             # 全队并发的私有 helper 总量上限
     maxMembers: 8                 # 团队人数上限
     executionPrompt: |            # 注入成员 persona 与每次任务派工
       The document does not need to record the process; it should only record facts, unless I explicitly request the process to be recorded.
@@ -88,70 +91,11 @@
         deny: [web_search]        # 只移除这些全局工具
 ```
 
-`memberMaxDepth` 是**成员相对**的委派层数上限（`0` = 禁止），而宿主 `subagent.maxDepth` 是**绝对深度**上限（默认 `1`）。成员本身已处于宿主深度 `1`，因此实际可用后代层数为 `min(memberMaxDepth, max(0, hostMaxDepth − memberDepth))`：只把 `memberMaxDepth` 设为 `1` 而不调整宿主设置时，成员仍然无法委派。要放行一层后代，请在 **Plugins → Subagent → Limits → “Maximum recursion depth”** 把宿主递归深度调到至少 `2`（等价于 profile 的 Cordis patch 中 `subagent` 条目写 `config.maxDepth: 2`）；委派工具若显式配置了自己的 `maxDepth`，以工具为准，宿主设置的改动在下一次委派尝试时生效。宿主因深度拒绝时会返回可操作的错误，直接给出本次尝试深度与需要调到的值。
+`memberMaxDepth` 是**成员相对**的委派层数上限（`0` = 禁止），而宿主 `subagent.maxDepth` 是**绝对深度**上限（默认 `1`）。成员在任何深度都不会保留宿主自带的 `subagent`、`subagent_fork`、`send_message`：这些通道绕过 helper 预算与隔离，所有委派必须走 `agent_teams_delegate`。这是权限边界而不是建议：成员自行启动的原生子会话、以及任何位于成员之下但没有可解析标签的会话，一律按 helper 处理（只保留执行类工具），不会退化成普通会话。成员本身已处于宿主深度 `1`，因此实际可用后代层数为 `min(memberMaxDepth, max(0, hostMaxDepth − memberDepth))`：只把 `memberMaxDepth` 设为 `1` 而不调整宿主设置时，成员仍然无法委派。要放行一层后代，请在 **Plugins → Subagent → Limits → “Maximum recursion depth”** 把宿主递归深度调到至少 `2`（等价于 profile 的 Cordis patch 中 `subagent` 条目写 `config.maxDepth: 2`）；委派工具若显式配置了自己的 `maxDepth`，以工具为准，宿主设置的改动在下一次委派尝试时生效。宿主因深度拒绝时会返回可操作的错误，直接给出本次尝试深度与需要调到的值。 `memberMaxDepth` 开启后成员可见 `agent_teams_delegate`，用于把自身任务中可独立推进的部分分包给私有 helper：helper 不进成员名单、不可协调、不保留任何原生嵌套工具、不可再派生，结果回到派生它的成员，由该成员整合并对队长负责。`memberMaxHelpers`（默认 `2`）与 `teamMaxHelpers`（默认 `8`）分别限制单成员并发与全队总量，超限返回 `accepted: false` 的结构化拒绝；helper 结束/失败/取消后释放名额。
 
 `toolPolicies` 的 id 由部署方声明，成员只能按 id 选择：`agent_teams_add_member` 的 `tool_policy`、内联 `plan` 的成员行，或 profile 成员行的 `tool_policy`。队长模型不能提交原始 allow/deny 列表，也不能在运行时新建策略。队长专属工具始终被拒绝且无法通过 allow 列表重新打开；四个协调工具（`agent_teams_claim_task`、`agent_teams_update_task`、`agent_teams_send_message`、`agent_teams_status`）始终可用，策略也不允许拒绝它们。未知 id、空策略或空列表会在挂载时或写入成员前直接失败，不会留下成员或可恢复的孤儿会话。生效的策略 id 与解析后的过滤器会写入 `team.json`（`toolPolicy` / `toolFilter`），`agent_teams_status` 显示策略 id；重启后由子会话持久 descriptor 重新应用同一过滤器。未配置策略的成员保持原有工具集与记录结构。该能力是全局工具的模型可见性与调用限制，不是 OS 沙箱或授权边界。
 
 最终优先级为：成员显式 `provider` + `model` / `model` → `memberModel` → 队长当前路由。成员沿用队长当前 provider/model 时继承队长的思考强度；provider 或 model 任一改变时自动使用目标模型的默认档。显式 `reasoning_effort`（目标模型支持的档位 id，或 `"default"`）优先，并在目标 provider/model 上创建前校验；不兼容时成员创建会明确失败。最终生效的 provider/model/思考强度会写入 `team.json`，供状态查询和成员冷恢复使用。
-
-## Loom 成员后端（可选）
-
-默认关闭（`memberBackend: dsh`）。开启后每个成员仍然是 DSH 里一个可续聊子会话——会话页、消息、中断、「打开成员会话」、`/agent-teams` 返回按钮都照旧——但真实工作在**本机 `loom` CLI 的持久会话**里执行：
-
-- 桥接会话负责这一轮的消息转述与结果回帖，不自己完成业务工作；每个成员回合会多一次轻量的桥接模型调用。
-- Loom 会话用 `--resume <uuid>` 续聊，宿主重启、插件重载后仍能接上；session id 持久化在团队状态目录的 `loom/` 下。
-- Loom 侧通过内置 MCP 服务操作团队任务板：`claim_task`、`update_task`、`send_message`、`status`，与 DSH 工具共用同一套身份、attempt_id 与锁。token 按成员每轮签发、默认 6 小时过期，磁盘上只存 SHA-256。
-- Loom 成员的桥接会话只应以 `loom_exec` 执行；团队操作走 Loom 侧的任务板 MCP 工具（`claim_task` 等）。DSH 0.2.2 的 activation 路径会丢弃 `toolFilter`，因此插件在工具层强制：桥接会话 id 直接调用 `claim_task`/`update_task`/`send_message`/`status` 会被拒绝（`Loom-backed member ... must act through loom_exec`），只有 MCP board token 路径放行；t7 有对应单测、t8 会解析桥接会话日志断言只有 `loom_exec`。
-- MCP 配置（含短期 token）写到系统临时目录 `agent-teams-mcp/`，轮次结束即删除，不落仓库；token 在磁盘上只存 SHA-256。
-- 恢复：桥接会话重建时写 `bridge_respawned` 标记；工作区搬迁会导致 Loom 会话重建并通知 captain（旧/新 session id 都写进通知）。
-
-### 配置
-
-```yaml
-memberBackend: loom
-loom:
-  executable: loom          # `loom` 可执行文件路径或 PATH 名
-  model: kimi-k3            # 可选；留空沿用 ADE 当前路由
-  permissionMode: bypassPermissions
-  turnTimeoutMs: 1800000
-  maxResultChars: 60000
-```
-
-这是插件级默认（`cordis.patch.yml` 或 profile overlay）。团队可用 `agent_teams_create` 的 `member_backend` 与 `loom` 覆盖，staged 期间可用 `agent_teams_edit_plan` 修改，结果写进 `team.json` 并以团队显式值为准（解析顺序：团队显式 > 插件级 > `dsh`）。profile 快照不提供后端默认（留给后续）。同一挂载下**此后新加入的成员**使用 Loom；已有成员保持原样，运行中不能逐成员切换。切回 DSH 需要把配置改回 `dsh`（或新起一个挂载/团队）。
-
-`permissionMode` 默认 `bypassPermissions`：Loom 成员在无人值守下跑长任务，不能停下来等审批。这等于把该 ADE 的默认权限交给成员，只在你能接受该风险的机器和工作区开启。
-
-### 与 DSH 成员的差异
-
-| | DSH 成员 | Loom 成员 |
-| --- | --- | --- |
-| 执行体 | DSH 子会话直接跑模型 | 本机 `loom` CLI 持久会话 |
-| DSH 会话 | 就是执行体 | 桥接：展示、续聊、中断 |
-| 工具 | 按成员 tool policy | 仅 `loom_exec` + MCP 任务板 |
-| 多轮上下文 | DSH 会话 | Loom session（`--resume`） |
-| 模型路由 | 成员 provider/model | ADE 路由 + 可选 `loom.model` |
-| 并发 | 受 DSH 调度 | 单 ADE 串行排队 |
-
-### 面板
-
-团队面板给 Loom 团队和 Loom 成员打 `Loom` 徽标；悬停可看 Loom 会话 id、执行模型与桥接模型。徽标与 session id 来自团队状态，不是从模型名推断。成员行的「打开成员会话」仍打开 DSH 桥接会话。
-
-### 依赖与限制
-
-- 本机需已安装 `loom` 并完成登录；Loom 会话按工作目录存储（`~/.loom/projects/...`）。
-- 同一时刻只支持一个 ADE：多个 Loom 成员/团队会串行排队，不会并行跑在不同 ADE 上。
-- 中断先结束 Loom 进程组，再中断桥接回合；宿主崩溃遗留的 Loom 进程组会在下次启动时清理。
-- 团队状态目录只存 session id 和每轮事件日志，不复制 Loom 的对话内容。
-
-### 故障排查
-
-| 现象 | 可能原因 | 处理 |
-| --- | --- | --- |
-| 回合报未登录 / 401 | `loom` 未登录或登录过期 | 终端直接跑一次 `loom` 确认登录后重试 |
-| `No conversation found with session ID` | Loom 会话文件被清理 | 自动以新会话继续，团队状态会更新 session id；历史上下文丢失 |
-| 回合超时 | `turnTimeoutMs` 内未结束 | 调大 `loom.turnTimeoutMs`，检查 ADE 模型路由 |
-| 任务板调用 401/403 | token 过期或成员不匹配 | 下一轮自动重签；持续失败看宿主日志 |
-| 重启后成员 idle 且无输出 | 桥接会话待唤醒 | 给成员发一条消息继续；孤儿 Loom 进程会在启动时清理 |
 
 ## 使用协议
 

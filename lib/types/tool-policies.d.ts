@@ -21,12 +21,26 @@
  *    deny them;
  * 3. an allow-list policy explicitly includes those coordination tools;
  * 4. the effective deny list is the union of the policy deny list and the
- *    captain-only deny list.
+ *    captain-only deny list;
+ * 5. the native nesting tools (`subagent`, `subagent_fork`, `send_message`) are
+ *    denied to a member at every depth, so the only path to a child session is
+ *    `agent_teams_delegate`, which enforces the helper budget and filter;
+ * 6. the private delegation tool (`agent_teams_delegate`) follows
+ *    `memberMaxDepth`: denied at depth 0, injected into an allow-list policy
+ *    above it, and always denied together with the nesting tools to a helper.
  * @module dsh-agent-teams/tool-policies
  */
 /**
+ * Host tools every member is denied, at every depth: a member delegates through
+ * `agent_teams_delegate` only, because a native subagent would bypass the
+ * helper budget, the helper filter, and the helper prompt (#H1). `subagent_fork`
+ * is the web-style composition's renamed nesting tool, so both spellings are
+ * named here; the host resolves whichever exists.
+ */
+export declare const NESTING_DENY_TOOLS: readonly ["subagent", "subagent_fork", "send_message"];
+/**
  * Deny names the lenient spawn retry may drop when the host reports them
- * unknown: exactly the built-in captain-only and depth entries (#163/#164).
+ * unknown: exactly the built-in captain-only and nesting entries (#163/#164).
  * Names an owner policy declares are never relaxed — a policy that the host
  * cannot apply must fail loud instead of silently applying a different one.
  */
@@ -107,6 +121,19 @@ export declare function memberSpawnRelaxableDeny(policy: MemberToolPolicy | unde
  * @returns the declared policy.
  */
 export declare function requireToolPolicy(policies: Record<string, MemberToolPolicy>, id: string): MemberToolPolicy;
+/**
+ * Deny set of one private helper: every team tool (which already contains the
+ * captain-only names and the four member coordination tools), the delegation
+ * tool itself, and every nesting entry. Helpers execute sub-work only — they
+ * never coordinate, delegate, or appear in a roster.
+ *
+ * The capability layer applies exactly this set to a helper Agent, so the
+ * managed-activation path (whose start request cannot carry a filter) exposes
+ * the same tools as a legacy provider that receives it at spawn time (#H3).
+ * @param knownTools - the host's restrictable-name view, or undefined to deny verbatim.
+ * @returns the effective helper filter (deny only).
+ */
+export declare function helperToolFilter(knownTools?: ReadonlySet<string>): MemberToolFilter;
 /**
  * Turn a selected policy (or no policy) into the immutable effective filter.
  *

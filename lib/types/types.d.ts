@@ -274,14 +274,6 @@ export interface TeamMember {
      * member. Cleared by the next successful start.
      */
     spawnError?: string;
-    /**
-     * Persistent Loom session id for a member running on the `loom` backend.
-     *
-     * The authoritative per-member record (bridge session id, run history, lock,
-     * transcript) lives in `.agent-teams/<team>/loom/<member>.json`; this mirror
-     * keeps the id observable in team state for diagnostics and the console.
-     */
-    loomSessionId?: string;
 }
 /** One mailbox message. */
 export interface TeamMessage {
@@ -313,29 +305,6 @@ export interface TeamModelFallback {
     provider: string;
     model: string;
 }
-/**
- * Team-scoped Loom backend settings. Every field is optional and falls back to
- * the plugin config, so a team only records what it overrides.
- */
-export interface TeamLoomConfig {
-    /** `loom` executable (`loom` on PATH by default). */
-    executable?: string;
-    /** Loom model hint passed as `--model`; missing keeps the ADE's own route. */
-    model?: string;
-    /**
-     * `--permission-mode`. The plugin default is `bypassPermissions`: member
-     * turns run unattended, so Loom must not block on an approval prompt that no
-     * human will see. That means a member can execute any command the operator's
-     * account can run; set `default` or `acceptEdits` to require approvals.
-     */
-    permissionMode?: TeamLoomConfigPermissionMode;
-    /** Per-turn wall-clock budget in milliseconds. */
-    turnTimeoutMs?: number;
-    /** Cap on the result text returned to the bridge model. */
-    maxResultChars?: number;
-}
-/** Loom CLI permission modes the backend forwards verbatim. */
-export type TeamLoomConfigPermissionMode = 'default' | 'acceptEdits' | 'bypassPermissions';
 export interface TeamProfileSnapshot {
     name: string;
     description?: string;
@@ -390,12 +359,4 @@ export interface TeamState {
     reviewPolicy?: ReviewPolicy;
     /** Set when an automatic review/repair loop hits its configured ceiling. */
     escalated?: boolean;
-    /**
-     * Member execution backend. Fixed when the team is created and immutable once
-     * a member has run. Missing keeps the historical behavior: follow the plugin
-     * default, which is `dsh` (spawn/fork subagents).
-     */
-    memberBackend?: 'dsh' | 'loom';
-    /** Loom backend overrides for this team; only present when it uses Loom. */
-    loom?: TeamLoomConfig;
 }

@@ -28,8 +28,12 @@ export interface ToolsConfig {
     executionPrompt?: string;
     /** Plugin fallback route. */
     fallback?: import('./profiles.ts').TeamModelFallbackConfig;
-    /** Member delegation depth cap. */
+    /** Member delegation depth cap; `0` closes private helper delegation. */
     memberMaxDepth?: number;
+    /** Concurrent private helpers one member may hold (`memberMaxHelpers`). */
+    memberMaxHelpers?: number;
+    /** Concurrent private helpers the whole team may hold (`teamMaxHelpers`). */
+    teamMaxHelpers?: number;
     /** Team size cap (members). */
     maxMembers: number;
     /** Named team profiles from the active DSH profile. */

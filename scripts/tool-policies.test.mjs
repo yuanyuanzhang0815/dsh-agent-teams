@@ -11,10 +11,12 @@ import {
   optionalToolPolicy,
   parseToolPolicies,
   requireToolPolicy,
+  helperToolFilter,
+  NESTING_DENY_TOOLS,
   resolveMemberToolFilter,
 } from '../lib/tool-policies.js'
 import { memberToolFilter, startMemberWithLenientFilter } from '../lib/harness-compat.js'
-import { CAPTAIN_TOOL_NAMES, MEMBER_TOOL_NAMES } from '../lib/tool-names.js'
+import { CAPTAIN_TOOL_NAMES, MEMBER_DELEGATE_TOOL_NAME, MEMBER_TOOL_NAMES, TEAM_TOOL_NAMES } from '../lib/tool-names.js'
 import { createTeamDir, readTeam } from '../lib/state.js'
 
 /**
@@ -69,16 +71,55 @@ test('a deny-only policy unions the captain-only deny list', () => {
 })
 
 test('the legacy filter of a member without a policy is unchanged', () => {
-  const hostNames = new Set(['subagent_fork', 'send_message', 'skill', ...CAPTAIN_TOOL_NAMES])
+  const hostNames = new Set(['subagent', 'subagent_fork', 'send_message', 'skill', ...CAPTAIN_TOOL_NAMES, MEMBER_DELEGATE_TOOL_NAME])
+  const withoutDelegation = [...CAPTAIN_TOOL_NAMES, ...NESTING_DENY_TOOLS, MEMBER_DELEGATE_TOOL_NAME]
   assert.deepEqual(resolveMemberToolFilter(undefined, { maxDepth: 0 }), memberToolFilter(0, undefined))
   assert.deepEqual(
     memberToolFilter(0, undefined).deny,
-    [...CAPTAIN_TOOL_NAMES, 'subagent', 'send_message'],
-    'without a registry view the depth entries pass through verbatim',
+    withoutDelegation,
+    'without a registry view the nesting and delegation entries pass through verbatim',
   )
-  assert.deepEqual(memberToolFilter(0, hostNames).deny, [...CAPTAIN_TOOL_NAMES, 'send_message'])
-  assert.deepEqual(memberToolFilter(1, undefined).deny, [...CAPTAIN_TOOL_NAMES])
+  assert.deepEqual(memberToolFilter(0, hostNames).deny, [...CAPTAIN_TOOL_NAMES, ...NESTING_DENY_TOOLS, MEMBER_DELEGATE_TOOL_NAME])
+  // Native nesting stays closed at every depth: delegation goes through the
+  // budgeted tool, never through the host's own subagent surfaces (#H1).
+  assert.deepEqual(memberToolFilter(1, undefined).deny, [...CAPTAIN_TOOL_NAMES, ...NESTING_DENY_TOOLS], 'native nesting is refused at depth 1 too')
   assert.deepEqual(resolveMemberToolFilter({ allow: ['read'] }, { maxDepth: 0, knownTools: hostNames }).deny, memberToolFilter(0, hostNames).deny)
+})
+
+test('the private delegation tool follows memberMaxDepth', () => {
+  const known = new Set([...TEAM_TOOL_NAMES, MEMBER_DELEGATE_TOOL_NAME, 'read', 'bash'])
+  // Closed by default: a member never sees the subcontract tool.
+  assert.ok(memberToolFilter(0, known).deny.includes(MEMBER_DELEGATE_TOOL_NAME))
+  assert.ok(resolveMemberToolFilter(undefined, { maxDepth: 0, knownTools: known }).deny.includes(MEMBER_DELEGATE_TOOL_NAME))
+  // An allow-list policy must not lose it once delegation is enabled.
+  const enabled = resolveMemberToolFilter({ allow: ['read'] }, { maxDepth: 1, knownTools: known })
+  assert.ok(enabled.allow.includes(MEMBER_DELEGATE_TOOL_NAME), 'an allow list keeps the delegation tool')
+  assert.ok(!enabled.deny.includes(MEMBER_DELEGATE_TOOL_NAME))
+  // Still hidden when the host has no such tool registered.
+  const absentHost = new Set([...TEAM_TOOL_NAMES, 'read'])
+  assert.ok(!memberToolFilter(0, absentHost).deny.includes(MEMBER_DELEGATE_TOOL_NAME),
+    'an unknown host name is never forwarded to tools.restrict()')
+  // A member without a policy keeps the tool while delegation is enabled.
+  assert.ok(!memberToolFilter(1, known).deny.includes(MEMBER_DELEGATE_TOOL_NAME))
+  // A policy may still deny it explicitly, which wins over the depth default.
+  const denied = resolveMemberToolFilter({ deny: [MEMBER_DELEGATE_TOOL_NAME] }, { maxDepth: 1, knownTools: known })
+  assert.ok(denied.deny.includes(MEMBER_DELEGATE_TOOL_NAME))
+})
+
+test('the helper filter denies every coordination and nesting surface', () => {
+  const known = new Set([...TEAM_TOOL_NAMES, MEMBER_DELEGATE_TOOL_NAME, ...NESTING_DENY_TOOLS, 'read', 'bash'])
+  const filter = helperToolFilter(known)
+  for (const name of [...TEAM_TOOL_NAMES, MEMBER_DELEGATE_TOOL_NAME, ...NESTING_DENY_TOOLS]) {
+    assert.ok(filter.deny.includes(name), `${name} must be denied to a helper`)
+  }
+  assert.ok(!filter.deny.includes('read'))
+  assert.ok(!filter.deny.includes('bash'))
+  assert.equal(filter.allow, undefined)
+  // The helper surface is exactly the member surface plus the nesting entries:
+  // a helper can never reclaim what its parent could already not use.
+  for (const name of CAPTAIN_TOOL_NAMES) assert.ok(filter.deny.includes(name), `${name} must be denied to a helper`)
+  assert.ok(!helperToolFilter(new Set(['read'])).deny.includes('agent_teams_status'),
+    'an unknown host name is dropped instead of failing the helper spawn')
 })
 
 test('malformed policies fail before a member could ever be persisted', () => {
@@ -102,16 +143,16 @@ test('the spawn retry relaxes only the built-in deny entries', async () => {
   const rejection = names => new Error(
     `tools.restrict() names unknown global tool${names.length > 1 ? 's' : ''} ${names.map(name => `"${name}"`).join(', ')}; known global tools: x`,
   )
-  assert.deepEqual(BUILTIN_DENY_TOOLS, [...CAPTAIN_TOOL_NAMES, 'subagent', 'send_message'])
+  assert.deepEqual(BUILTIN_DENY_TOOLS, [...CAPTAIN_TOOL_NAMES, ...NESTING_DENY_TOOLS])
 
   // The #163/#164 recovery path stays: a host that renamed or dropped a
   // delegation tool still starts the member.
   const attempts = []
   const started = await startMemberWithLenientFilter(async filter => {
     attempts.push([...filter.deny])
-    if (attempts.length === 1) throw rejection(['subagent', 'send_message'])
+    if (attempts.length === 1) throw rejection([...NESTING_DENY_TOOLS])
     return 'started'
-  }, { deny: [...CAPTAIN_TOOL_NAMES, 'subagent', 'send_message'] })
+  }, { deny: [...CAPTAIN_TOOL_NAMES, ...NESTING_DENY_TOOLS] })
   assert.equal(started, 'started')
   assert.equal(attempts.length, 2)
   assert.deepEqual(attempts[1], [...CAPTAIN_TOOL_NAMES])
@@ -147,6 +188,7 @@ test('an owner-declared deny name is never relaxable, even when it overlaps a bu
   const relaxable = memberSpawnRelaxableDeny(policy)
   assert.ok(!relaxable.includes('send_message'), 'the owner-declared built-in name stays strict')
   assert.ok(relaxable.includes('subagent'), 'built-in names the owner did not declare stay relaxable')
+  assert.ok(relaxable.includes('subagent_fork'), 'the fork surface is relaxable on hosts that do not register it')
   assert.ok(CAPTAIN_TOOL_NAMES.every(name => relaxable.includes(name)))
   assert.ok(!relaxable.includes('web_search'), 'owner-only names were never relaxable')
 

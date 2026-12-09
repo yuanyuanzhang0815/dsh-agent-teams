@@ -9,14 +9,14 @@ export function consoleWorkspaceLabel(workspace: string, t: AgentTeamsTranslate)
   return workspace.trim() === '' ? t('console.unknownWorkspace') : workspace
 }
 
-function teamStatusLabel(row: ConsoleTeamRow, t: AgentTeamsTranslate): string {
+export function teamStatusLabel(row: ConsoleTeamRow, t: AgentTeamsTranslate): string {
   if (row.historic) return t('console.history')
   if (row.team.halted === true) return t('console.halted')
   if (row.team.phase === 'staged') return t('console.planning')
   return t('console.running')
 }
 
-function statusTone(row: ConsoleTeamRow): 'history' | 'halted' | 'planning' | 'running' {
+export function statusTone(row: ConsoleTeamRow): 'history' | 'halted' | 'planning' | 'running' {
   if (row.historic) return 'history'
   if (row.team.halted === true) return 'halted'
   if (row.team.phase === 'staged') return 'planning'

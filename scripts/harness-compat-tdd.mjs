@@ -11,7 +11,8 @@ import { SubagentRuntime } from '@deepseek-ai/dsh-subagent'
 import { drainMemberChildren, guardSubagentCreation, guardSubagentDelivery, installContinuableMemberSetup, memberToolFilter, queueMemberPrompt, restrictableToolNames, findOwnSessionEvent, startMember, steerMemberPrompt } from '../lib/harness-compat.js'
 import { installMemberSelectionRuntime, spawnMember } from '../lib/members.js'
 import { createTeamDir } from '../lib/state.js'
-import { CAPTAIN_TOOL_NAMES } from '../lib/tool-names.js'
+import { CAPTAIN_TOOL_NAMES, MEMBER_DELEGATE_TOOL_NAME } from '../lib/tool-names.js'
+import { NESTING_DENY_TOOLS } from '../lib/tool-policies.js'
 
 const queueKey = Symbol.for('dsh.subagent.queuePrompt')
 const deliverKey = Symbol.for('dsh.subagent.deliverPrompt')
@@ -458,11 +459,11 @@ await test('depth deny entries resolve against the host tool registry (#163, #16
   assert.equal(restrictableToolNames({ ctx: {} }), undefined, 'hosts without a registry view keep the verbatim list')
   assert.deepEqual(
     memberToolFilter(0, restrictableToolNames({ ctx: {} })).deny,
-    [...CAPTAIN_TOOL_NAMES, 'subagent', 'send_message'],
-    'unknown host shape: entries pass through unchanged',
+    [...CAPTAIN_TOOL_NAMES, ...NESTING_DENY_TOOLS, MEMBER_DELEGATE_TOOL_NAME],
+    'unknown host shape: entries pass through unchanged, including native nesting and private delegation',
   )
   assert.equal(restrictableToolNames({ ctx: { tools: { view: () => { throw new Error('older host shape') } } } }), undefined)
-  assert.deepEqual(memberToolFilter(1, undefined).deny, [...CAPTAIN_TOOL_NAMES], 'delegation-allowed members carry no depth entries')
+  assert.deepEqual(memberToolFilter(1, undefined).deny, [...CAPTAIN_TOOL_NAMES, ...NESTING_DENY_TOOLS], 'native nesting stays denied even when delegation is allowed')
 
   // End to end through spawnMember on a host whose registry lacks `subagent`.
   let received

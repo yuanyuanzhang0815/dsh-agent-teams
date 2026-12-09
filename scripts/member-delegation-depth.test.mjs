@@ -17,13 +17,29 @@
 //   T11 a disposed guard does NOT rewrite Host depth refusals
 //   T12 tree-boundary hosts keep `startActivation` tracking + scoped rewriting
 //   T13 ranged `snapshotEvents` sessions resolve the member descriptor without `ownEvents`
+//   T14 the helper budget refuses at depth 0 and reports usage
+//   T15 the per-member helper cap refuses and a release frees the slot
+//   T16 the team-wide helper cap refuses across members
+//   T17 prune drops helpers whose child stopped running
+//   T18 spawnHelper starts a labelled child with the helper filter and no roster entry
+//   T19 a refused delegation never calls the host
+//   T20 a settled helper releases its slot
+//   T21 capabilities give a helper the lowest privilege set, a member the board, a captain the rest
+//   T22 an unlabelled child below a member is a helper by lineage, never an ordinary session
+//   T23 a helper label that cannot be parsed still degrades to a helper
+//   T24 member and helper labels survive colons, spaces, and slashes
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { delegationAdvisory, installMemberDelegationGuard } from '../lib/members.js'
+import { readFile } from 'node:fs/promises'
+import { delegationAdvisory, installMemberDelegationGuard, spawnHelper } from '../lib/members.js'
 import { hostDelegationBudget, hostDelegationDepth, isHostDepthRefusal } from '../lib/harness-compat.js'
+import { HelperBudget, helperLabel, memberLabel, parseHelperLabel, parseMemberLabel, requireLabelPart } from '../lib/helpers.js'
+import { CAPTAIN_TOOL_NAMES, MEMBER_DELEGATE_TOOL_NAME, MEMBER_TOOL_NAMES, TEAM_TOOL_NAMES } from '../lib/tool-names.js'
+import { NESTING_DENY_TOOLS } from '../lib/tool-policies.js'
+import { installTeamCapabilities, TEAM_ACTIVATION_PROMPT, TEAM_HELPER_PROMPT, TEAM_MEMBER_PROMPT } from '../lib/capabilities.js'
 
 const { SUBAGENT_DESCRIPTOR_VERSION } = await import('@deepseek-ai/dsh-subagent')
 
@@ -299,4 +315,424 @@ test('T13: ranged snapshotEvents sessions resolve member descriptors without own
       return true
     },
   )
+})
+
+/** Budget caps used by the helper cases. */
+function caps(overrides = {}) {
+  return { depth: 1, member: 2, team: 8, ...overrides }
+}
+
+test('T14: the helper budget refuses at depth 0 and reports usage', async t => {
+  const { root } = await workspaceWith(validTeam())
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const budget = new HelperBudget()
+  const stateRoot = join(root, STATE_DIR)
+  const refused = budget.admit({ stateRoot, teamId: TEAM_ID, memberName: MEMBER_NAME, limits: caps({ depth: 0 }) })
+  assert.equal(refused.accepted, false)
+  assert.equal(refused.refusal, 'depth')
+  assert.match(refused.message, /memberMaxDepth is 0/u)
+  assert.deepEqual(refused.usage, { member: 0, team: 0 })
+  assert.equal(refused.lease, undefined, 'a refusal never hands out a lease')
+
+  const admitted = budget.admit({ stateRoot, teamId: TEAM_ID, memberName: MEMBER_NAME, limits: caps() })
+  assert.equal(admitted.accepted, true)
+  assert.equal(admitted.lease.helperName, 'helper-1')
+  assert.deepEqual(admitted.usage, { member: 1, team: 1 })
+})
+
+test('T15: the per-member helper cap refuses and a release frees the slot', async t => {
+  const { root } = await workspaceWith(validTeam())
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const budget = new HelperBudget()
+  const stateRoot = join(root, STATE_DIR)
+  const limits = caps({ member: 1 })
+  const first = budget.admit({ stateRoot, teamId: TEAM_ID, memberName: MEMBER_NAME, limits })
+  assert.equal(first.accepted, true)
+  const second = budget.admit({ stateRoot, teamId: TEAM_ID, memberName: MEMBER_NAME, limits })
+  assert.equal(second.accepted, false)
+  assert.equal(second.refusal, 'member_helpers')
+  assert.match(second.message, /memberMaxHelpers is 1/u)
+  assert.deepEqual(second.usage, { member: 1, team: 1 })
+
+  budget.release(first.lease)
+  budget.release(first.lease) // idempotent: a late settle cannot underflow
+  assert.deepEqual(budget.usage(stateRoot, TEAM_ID, MEMBER_NAME), { member: 0, team: 0 })
+  assert.equal(budget.admit({ stateRoot, teamId: TEAM_ID, memberName: MEMBER_NAME, limits }).accepted, true)
+})
+
+test('T16: the team-wide helper cap refuses across members', async t => {
+  const { root } = await workspaceWith(validTeam())
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const budget = new HelperBudget()
+  const stateRoot = join(root, STATE_DIR)
+  const limits = caps({ member: 2, team: 2 })
+  assert.equal(budget.admit({ stateRoot, teamId: TEAM_ID, memberName: MEMBER_NAME, limits }).accepted, true)
+  assert.equal(budget.admit({ stateRoot, teamId: TEAM_ID, memberName: 'researcher', limits }).accepted, true)
+  const third = budget.admit({ stateRoot, teamId: TEAM_ID, memberName: 'reviewer', limits })
+  assert.equal(third.accepted, false)
+  assert.equal(third.refusal, 'team_helpers')
+  assert.match(third.message, /teamMaxHelpers is 2/u)
+  assert.deepEqual(third.usage, { member: 0, team: 2 })
+})
+
+test('T17: prune drops helpers whose child stopped running', async t => {
+  const { root } = await workspaceWith(validTeam())
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const budget = new HelperBudget()
+  const stateRoot = join(root, STATE_DIR)
+  const limits = caps({ member: 1 })
+  const admission = budget.admit({ stateRoot, teamId: TEAM_ID, memberName: MEMBER_NAME, limits })
+  budget.bind(admission.lease, 'helper-session-1')
+  // The bound helper holds the member's only slot.
+  assert.deepEqual(budget.usage(stateRoot, TEAM_ID, MEMBER_NAME), { member: 1, team: 1 })
+
+  // Still running: the slot stays held.
+  budget.prune(stateRoot, TEAM_ID, () => true)
+  assert.deepEqual(budget.usage(stateRoot, TEAM_ID, MEMBER_NAME), { member: 1, team: 1 })
+  // The child is gone: the leaked slot is reclaimed without a settle call.
+  budget.prune(stateRoot, TEAM_ID, () => false)
+  assert.deepEqual(budget.usage(stateRoot, TEAM_ID, MEMBER_NAME), { member: 0, team: 0 })
+})
+
+/** A fake host that records the activation spec, plus its parent member. */
+function fakeAgent({ id, cwd, label, restricted: makeRestricted, parentId }) {
+  const restricted = makeRestricted() ?? []
+  const agent = {
+    id,
+    session: {
+      id,
+      header: { cwd, ...(parentId === undefined ? {} : { parentSession: parentId }) },
+      ownEvents: () => (label === undefined ? [] : [{
+        type: 'subagent/descriptor',
+        seq: 1,
+        time: 0,
+        data: { version: SUBAGENT_DESCRIPTOR_VERSION, mode: 'continuable', provider: 'in-process', label },
+      }]),
+    },
+    ctx: {
+      tools: { restrict: filter => { restricted.push(filter); return () => undefined } },
+      effect: fn => { const dispose = fn(); return () => dispose?.() },
+      on: () => () => undefined,
+    },
+  }
+  return { agent, restricted }
+}
+
+function helperHarness(root, options = {}) {
+  const calls = []
+  let settle
+  const settlement = new Promise(resolve => { settle = resolve })
+  const runtime = {
+    list: () => ['in-process'],
+    getProvider: name => (name === 'in-process'
+      ? { prepareContinuable: () => undefined, capabilities: { persona: true, toolFilter: true } }
+      : undefined),
+    ...(options.legacy === true ? {
+      startContinuable: async spec => {
+        calls.push(spec)
+        return { childId: 'helper-session-0001' }
+      },
+    } : {
+      startActivation: async spec => {
+        calls.push(spec)
+        return { childId: 'helper-session-0001', result: settlement }
+      },
+    }),
+  }
+  const known = [
+    'read', 'bash', 'glob', 'grep', 'edit', 'write', 'run_code', 'skill',
+    'subagent', 'subagent_fork', 'send_message',
+    ...TEAM_TOOL_NAMES, MEMBER_DELEGATE_TOOL_NAME,
+  ]
+  const parent = {
+    id: MEMBER_ID,
+    session: { header: { cwd: root } },
+    ctx: { tools: { view: () => ({ restrictableNames: new Set(known) }) } },
+  }
+  const ctx = {
+    subagents: runtime,
+    agents: { get: () => undefined },
+    logger: { warn: () => undefined },
+  }
+  return { ctx, parent, calls, settle }
+}
+
+test('T18: spawnHelper starts a labelled child with the helper filter and no roster entry', async t => {
+  const { root } = await workspaceWith(validTeam())
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const teamFile = join(root, STATE_DIR, TEAM_ID, 'team.json')
+  const before = await readFile(teamFile, 'utf8')
+  const { ctx, parent, calls } = helperHarness(root, { legacy: true })
+  const budget = new HelperBudget()
+
+  const result = await spawnHelper(ctx, { provider: 'in-process' }, {
+    team: validTeam(),
+    memberName: MEMBER_NAME,
+    parent,
+    task: 'Measure the padding of the settings page at 1200px.',
+    label: 'measure-padding',
+    signal: new AbortController().signal,
+    budget,
+    limits: caps(),
+    stateDir: STATE_DIR,
+  })
+
+  assert.equal(result.accepted, true)
+  assert.equal(result.helper, 'measure-padding')
+  assert.equal(result.sessionId, 'helper-session-0001')
+  assert.deepEqual(result.usage, { member: 1, team: 1 }, 'the slot is held while the helper runs')
+
+  assert.equal(calls.length, 1)
+  const spec = calls[0]
+  assert.equal(spec.label, helperLabel(TEAM_ID, MEMBER_NAME, 'measure-padding'))
+  assert.deepEqual(parseHelperLabel(spec.label), { teamId: TEAM_ID, memberName: MEMBER_NAME, helperName: 'measure-padding' })
+  assert.equal(spec.request.parent, parent, 'the helper is a child of the delegating member')
+  assert.match(spec.request.prompt[0].text, /private helper session of "verifier"/)
+  assert.match(spec.request.prompt[0].text, /Measure the padding/, 'the sub-work reaches the helper')
+  assert.match(spec.request.prompt[0].text, /not a team member/u)
+  // Every team tool and the delegation tool are denied; execution tools survive.
+  for (const name of [...TEAM_TOOL_NAMES, MEMBER_DELEGATE_TOOL_NAME]) {
+    assert.ok(spec.request.toolFilter.deny.includes(name), `${name} must be denied to a helper`)
+  }
+  assert.ok(spec.request.toolFilter.deny.includes('subagent'), 'a helper cannot spawn further agents')
+  assert.ok(spec.request.toolFilter.deny.includes('subagent_fork'), 'a helper cannot fork work either')
+  assert.ok(spec.request.toolFilter.deny.includes('send_message'), 'a helper never messages anyone directly')
+  assert.ok(!spec.request.toolFilter.deny.includes('read'))
+  assert.ok(!spec.request.toolFilter.deny.includes('bash'))
+
+  assert.equal(await readFile(teamFile, 'utf8'), before, 'a helper is never written to team.json')
+  assert.equal(validTeam().members.length, 1)
+})
+
+test('T18b: an activation host still gets the label, and capabilities carries the restriction', async t => {
+  const { root } = await workspaceWith(validTeam())
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const { ctx, parent, calls } = helperHarness(root)
+  const budget = new HelperBudget()
+
+  const result = await spawnHelper(ctx, { provider: 'in-process' }, {
+    team: validTeam(), memberName: MEMBER_NAME, parent, task: 'sub-work',
+    signal: new AbortController().signal, budget, limits: caps(), stateDir: STATE_DIR,
+  })
+
+  assert.equal(result.accepted, true)
+  assert.equal(calls.length, 1)
+  const spec = calls[0]
+  assert.equal(spec.label, helperLabel(TEAM_ID, MEMBER_NAME, 'helper-1'), 'default helper names are generated')
+  assert.match(spec.request.prompt[0].text, /private helper session of "verifier"/)
+  // The host's start request has no toolFilter field: on activation hosts the
+  // deny list is applied to the child Agent by capabilities (covered by T21).
+  assert.equal(spec.request.toolFilter, undefined, 'an activation request carries no toolFilter')
+  assert.equal(spec.delivery, 'parent')
+})
+
+test('T19: a refused delegation never calls the host', async t => {
+  const { root } = await workspaceWith(validTeam())
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const { ctx, parent, calls } = helperHarness(root)
+  const budget = new HelperBudget()
+  const result = await spawnHelper(ctx, { provider: 'in-process' }, {
+    team: validTeam(),
+    memberName: MEMBER_NAME,
+    parent,
+    task: 'anything',
+    signal: new AbortController().signal,
+    budget,
+    limits: caps({ depth: 0 }),
+    stateDir: STATE_DIR,
+  })
+  assert.equal(result.accepted, false)
+  assert.equal(result.refusal, 'depth')
+  assert.equal(result.sessionId, '')
+  assert.equal(calls.length, 0, 'the budget gate decides before any host creation')
+
+  const overCap = new HelperBudget()
+  await spawnHelper(ctx, { provider: 'in-process' }, {
+    team: validTeam(), memberName: MEMBER_NAME, parent, task: 'a',
+    signal: new AbortController().signal, budget: overCap, limits: caps({ member: 1 }), stateDir: STATE_DIR,
+  })
+  const second = await spawnHelper(ctx, { provider: 'in-process' }, {
+    team: validTeam(), memberName: MEMBER_NAME, parent, task: 'b',
+    signal: new AbortController().signal, budget: overCap, limits: caps({ member: 1 }), stateDir: STATE_DIR,
+  })
+  assert.equal(second.accepted, false)
+  assert.equal(second.refusal, 'member_helpers')
+  assert.equal(calls.length, 1, 'only the admitted helper reached the host')
+})
+
+test('T20: a settled helper releases its slot', async t => {
+  const { root } = await workspaceWith(validTeam())
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const { ctx, parent, settle } = helperHarness(root)
+  const budget = new HelperBudget()
+  const stateRoot = join(root, STATE_DIR)
+  const result = await spawnHelper(ctx, { provider: 'in-process' }, {
+    team: validTeam(), memberName: MEMBER_NAME, parent, task: 'sub-work',
+    signal: new AbortController().signal, budget, limits: caps({ member: 1 }), stateDir: STATE_DIR,
+  })
+  assert.equal(result.accepted, true)
+  assert.deepEqual(budget.usage(stateRoot, TEAM_ID, MEMBER_NAME), { member: 1, team: 1 })
+
+  settle('done')
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(budget.usage(stateRoot, TEAM_ID, MEMBER_NAME), { member: 0, team: 0 })
+})
+
+test('T21: capabilities restrict a helper away from every coordination surface', async t => {
+  const { root } = await workspaceWith(validTeam())
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const sections = []
+  const agents = []
+  const ctx = {
+    systemPrompt: { section: definition => { sections.push(definition); return () => undefined } },
+    on: () => () => undefined,
+    agents: { list: () => agents, get: () => undefined },
+    logger: { warn: () => undefined },
+    effect: fn => { const dispose = fn(); return () => dispose?.() },
+  }
+  const restrictedOf = () => []
+  const helperAgent = fakeAgent({ id: 'helper-session-0001', cwd: root, label: helperLabel(TEAM_ID, MEMBER_NAME, 'helper-1'), restricted: restrictedOf })
+  const memberAgent = fakeAgent({ id: MEMBER_ID, cwd: root, label: undefined, restricted: restrictedOf })
+  const captainAgent = fakeAgent({ id: CAPTAIN_ID, cwd: root, label: undefined, restricted: restrictedOf })
+  agents.push(helperAgent.agent, memberAgent.agent, captainAgent.agent)
+  installTeamCapabilities(ctx, {
+    stateDir: STATE_DIR,
+    isPendingMember: agent => agent === memberAgent.agent,
+    memberMaxDepth: 1,
+    captainPrompt: () => 'CAPTAIN PROMPT',
+  })
+
+  const usage = sections.find(section => section.name === 'agent-teams:usage')
+  assert.ok(usage !== undefined, 'the usage section is registered')
+
+  // Helper: every coordination surface, native nesting, and delegate are
+  // denied; the prompt says what it is.
+  for (const name of [...TEAM_TOOL_NAMES, MEMBER_DELEGATE_TOOL_NAME, ...NESTING_DENY_TOOLS]) {
+    assert.ok(helperAgent.restricted[0].deny.includes(name), `${name} must be denied to a helper`)
+  }
+  assert.ok(!helperAgent.restricted[0].deny.includes('read'))
+  assert.equal(usage.text({ agent: helperAgent.agent }), TEAM_HELPER_PROMPT)
+
+  // Member: unchanged coordination set, native nesting refused at every depth,
+  // and it may delegate.
+  assert.deepEqual(memberAgent.restricted[0].deny, [...CAPTAIN_TOOL_NAMES, ...NESTING_DENY_TOOLS])
+  assert.ok(!memberAgent.restricted[0].deny.includes(MEMBER_DELEGATE_TOOL_NAME))
+  assert.equal(usage.text({ agent: memberAgent.agent }), TEAM_MEMBER_PROMPT)
+
+  // Disabled delegation: the member must not even see the tool.
+  const disabledSections = []
+  const disabledAgents = []
+  const disabledCtx = {
+    systemPrompt: { section: definition => { disabledSections.push(definition); return () => undefined } },
+    on: () => () => undefined,
+    agents: { list: () => disabledAgents, get: () => undefined },
+    logger: { warn: () => undefined },
+    effect: fn => { const dispose = fn(); return () => dispose?.() },
+  }
+  const closedMember = fakeAgent({ id: MEMBER_ID, cwd: root, label: undefined, restricted: () => [] })
+  disabledAgents.push(closedMember.agent)
+  installTeamCapabilities(disabledCtx, {
+    stateDir: STATE_DIR,
+    isPendingMember: agent => agent === closedMember.agent,
+    captainPrompt: () => 'CAPTAIN PROMPT',
+  })
+  assert.ok(closedMember.restricted[0].deny.includes(MEMBER_DELEGATE_TOOL_NAME), 'memberMaxDepth 0 hides delegation from members')
+  assert.equal(disabledSections[0].text({ agent: closedMember.agent }), TEAM_MEMBER_PROMPT)
+
+  // Captain: keeps every tool except private delegation.
+  assert.deepEqual(captainAgent.restricted[0].deny, [MEMBER_DELEGATE_TOOL_NAME])
+  assert.equal(usage.text({ agent: captainAgent.agent }), `${TEAM_ACTIVATION_PROMPT}\n\nCAPTAIN PROMPT`)
+})
+
+/** A capability host holding one visible agent registry. */
+function capabilityHarness(root, registry) {
+  const sections = []
+  const agents = [...registry.values()]
+  const ctx = {
+    systemPrompt: { section: definition => { sections.push(definition); return () => undefined } },
+    on: () => () => undefined,
+    agents: { list: () => agents, get: id => registry.get(id) },
+    logger: { warn: () => undefined },
+    effect: fn => { const dispose = fn(); return () => dispose?.() },
+  }
+  return { ctx, sections, usage: () => sections.find(section => section.name === 'agent-teams:usage') }
+}
+
+test('T22: an unlabelled child below a member is a helper by lineage', async t => {
+  const { root } = await workspaceWith(validTeam())
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const memberAgent = fakeAgent({ id: MEMBER_ID, cwd: root, restricted: () => [] })
+  // A native subagent (or any other child the member started itself) carries
+  // no helper label: its lineage must still decide the exposure (#H1).
+  const childAgent = fakeAgent({ id: 'anonymous-child-0001', cwd: root, parentId: MEMBER_ID, restricted: () => [] })
+  const registry = new Map([[MEMBER_ID, memberAgent.agent], [childAgent.agent.id, childAgent.agent]])
+  const { ctx, usage } = capabilityHarness(root, registry)
+  installTeamCapabilities(ctx, {
+    stateDir: STATE_DIR,
+    isPendingMember: agent => agent === memberAgent.agent,
+    memberMaxDepth: 2,
+    captainPrompt: () => 'CAPTAIN PROMPT',
+  })
+
+  for (const name of [...TEAM_TOOL_NAMES, MEMBER_DELEGATE_TOOL_NAME, ...NESTING_DENY_TOOLS]) {
+    assert.ok(childAgent.restricted[0].deny.includes(name), `${name} must be denied to a child of a member`)
+  }
+  assert.equal(usage().text({ agent: childAgent.agent }), TEAM_HELPER_PROMPT, 'never the captain prompt')
+  assert.ok(!childAgent.restricted[0].deny.includes('read'), 'the child can still execute its sub-work')
+})
+
+test('T23: an ambiguous helper label still degrades to a helper', async t => {
+  const { root } = await workspaceWith(validTeam())
+  t.after(() => rm(root, { recursive: true, force: true }))
+  // A label a damaged writer produced: it claims to be a helper but carries no
+  // member or helper name. It must degrade to the lowest privilege.
+  const broken = fakeAgent({ id: 'helper-session-0002', cwd: root, label: 'agent-teams-helper:team-a', restricted: () => [] })
+  const registry = new Map([[broken.agent.id, broken.agent]])
+  const { ctx, usage } = capabilityHarness(root, registry)
+  installTeamCapabilities(ctx, {
+    stateDir: STATE_DIR,
+    isPendingMember: () => false,
+    memberMaxDepth: 1,
+    captainPrompt: () => 'CAPTAIN PROMPT',
+  })
+
+  assert.ok(broken.restricted.length === 1, 'the session is restricted, never left ordinary')
+  assert.ok(broken.restricted[0].deny.includes(MEMBER_DELEGATE_TOOL_NAME))
+  assert.ok(broken.restricted[0].deny.includes('agent_teams_create'))
+  assert.equal(usage().text({ agent: broken.agent }), TEAM_HELPER_PROMPT)
+})
+
+test('T24: member and helper labels survive colons, spaces, and slashes', () => {
+  for (const [teamId, memberName] of [
+    [TEAM_ID, 'ui:spacing'],
+    [TEAM_ID, 'back:end'],
+    ['team:a', 'docs / writer'],
+    [TEAM_ID, '张源渊:产品'],
+  ]) {
+    const label = memberLabel(teamId, memberName)
+    assert.deepEqual(parseMemberLabel(label), { teamId, memberName }, `round-trips ${label}`)
+    // A colon inside a part must be encoded, so the payload stays unambiguous.
+    if (memberName.includes(':')) assert.ok(!label.slice(label.indexOf(':') + 1).includes(':') || label.includes('%3A'))
+  }
+  assert.deepEqual(
+    parseHelperLabel(helperLabel('team:a', 'back:end', 'probe:one')),
+    { teamId: 'team:a', memberName: 'back:end', helperName: 'probe:one' },
+  )
+  assert.equal(parseMemberLabel('agent-teams:'), undefined, 'an incomplete label never parses')
+  assert.equal(parseHelperLabel('agent-teams-helper:team-a'), undefined, 'an incomplete helper label never parses')
+  assert.equal(parseHelperLabel('agent-teams:team-a:worker'), undefined, 'a member label is never a helper label')
+  // A pre-encoding writer whose helper name contained a colon still resolves as
+  // *some* helper (safe: helpers keep the lowest privilege), never as an
+  // ordinary session.
+  assert.deepEqual(
+    parseHelperLabel('agent-teams-helper:team-a:back:end'),
+    { teamId: 'team-a', memberName: 'back', helperName: 'end' },
+    'a legacy colon-bearing label still parses as a helper',
+  )
+
+  // Owner-supplied names reach the label encoder, so control characters are
+  // refused with a message that names the fix instead of corrupting the label.
+  assert.throws(() => requireLabelPart('bad\u0001name', 'helper label'), /control characters/u)
+  assert.throws(() => requireLabelPart('   ', 'helper label'), /must not be empty/u)
+  assert.equal(requireLabelPart('  measure padding  ', 'helper label'), 'measure padding')
 })

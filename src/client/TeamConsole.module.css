@@ -312,6 +312,179 @@
   line-height: 1.5;
 }
 
+.treeItem {
+  min-width: 0;
+}
+
+.treeRow {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  min-width: 0;
+}
+
+.treeCaret {
+  flex: none;
+  align-self: center;
+  width: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 10px;
+  line-height: 18px;
+  cursor: pointer;
+}
+
+.treeCaret:hover {
+  background: var(--dsw-alias-bg-module-platform);
+  color: var(--dsw-alias-label-primary);
+}
+
+.treeCaret:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 1px;
+}
+
+.treeCaretSpace {
+  flex: none;
+  width: 18px;
+}
+
+.treeRow > .teamRow {
+  flex: 1;
+  min-width: 0;
+}
+
+.treeChildren {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 5px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.treeMemberRow,
+.treeHelperRow {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  border: 1px solid transparent;
+  background: var(--dsw-alias-bg-layer-1);
+  text-align: left;
+}
+
+.treeMemberRow {
+  padding: 7px 9px;
+  border-radius: 8px;
+}
+
+.treeMemberRow:hover {
+  border-color: var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-module-platform);
+}
+
+.treeHelperRow {
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.treeHelperRow:hover {
+  border-color: var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-1);
+}
+
+.treeHelperRow[disabled] {
+  opacity: .58;
+  cursor: not-allowed;
+}
+
+.treeSessionInfo {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1;
+  min-width: 0;
+}
+
+.treeSessionName {
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.treeHelperRow .treeSessionName {
+  font-size: 11px;
+  font-weight: 520;
+}
+
+.treeSessionDetail {
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 10px;
+  line-height: 1.45;
+}
+
+.treeSessionDetail > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.treeKind {
+  flex: none;
+  color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary));
+}
+
+.treeSessionMeta {
+  flex: none;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.treeSessionDisabled {
+  flex: none;
+  max-width: 96px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 9px;
+  line-height: 1.3;
+  text-align: end;
+}
+
+.statusDot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--dsw-alias-label-tertiary);
+}
+
+.statusDot[data-status='running'] {
+  background: var(--dsw-alias-state-business-primary);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-state-business-primary) 16%, transparent);
+}
+
+.statusDot[data-status='waiting'] {
+  background: color-mix(in srgb, var(--dsw-alias-label-tertiary) 70%, transparent);
+}
+
+.statusDot[data-status='completed'] {
+  background: color-mix(in srgb, var(--dsw-alias-label-secondary) 50%, transparent);
+}
+
 .detail {
   min-width: 0;
 }

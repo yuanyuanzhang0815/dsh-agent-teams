@@ -25,7 +25,15 @@ const hook = registerHooks({
 const { TeamSection } = await import('../lib/client/ActivityPanel.js')
 const { TeamList, WorkspaceFilter } = await import('../lib/client/TeamList.js')
 const { ConsoleReturnButton, CONSOLE_PANEL_ID, restoreConsoleTarget } = await import('../lib/client/TeamConsole.js')
-const { createTeamConsoleState, teamRecordKey } = await import('../lib/client/team-console-state.js')
+const {
+  buildConsoleTree,
+  collectTeamSessions,
+  consoleTreeMemberKey,
+  consoleTreeTeamKey,
+  createTeamConsoleState,
+  teamRecordKey,
+} = await import('../lib/client/team-console-state.js')
+const { SessionTree, sessionTreeCollapse } = await import('../lib/client/SessionTree.js')
 const { createConsoleReturnTarget, openMemberFromConsole } = await import('../lib/client/session-navigation.js')
 hook.deregister()
 
@@ -224,4 +232,105 @@ test('ConsoleReturnButton shows only for the remembered member session and resto
   const targetOk = { panelId: CONSOLE_PANEL_ID, teamKey: teamRecordKey(teamB), memberSessionId: 'member-ok' }
   assert.equal(await openMemberFromConsole(navigation, targetOk, async () => 'subagent'), 'subagent')
   assert.equal(navigation.getSnapshot(), targetOk)
+})
+
+function treeFor(teamRow, sessions) {
+  return buildConsoleTree(teamRow, collectTeamSessions(teamRow, sessions))
+}
+
+test('console session tree indents member and helper rows by real depth', () => {
+  const live = team('A', 'tree', { name: 'Tree crew' })
+  const row = { key: teamRecordKey(live), team: live, historic: false }
+  const tree = treeFor(row, [
+    { id: 'captain', running: true },
+    { id: 'member-1', parentId: 'captain', origin: 'subagent', displayTitle: 'Developer session', running: true },
+    { id: 'helper-1', parentId: 'member-1', origin: 'subagent', displayTitle: 'Research helper' },
+    { id: 'helper-2', parentId: 'member-1', origin: 'subagent', displayTitle: 'Test helper' },
+  ])
+  const html = renderToStaticMarkup(React.createElement(SessionTree, {
+    trees: [tree], selectedKey: row.key, onSelect() {}, onOpen() {}, t,
+  }))
+
+  assert.match(html, /data-console-session-tree/)
+  assert.match(html, /data-console-tree-team=/)
+  assert.match(html, /data-session-role="member" data-depth="1"/)
+  assert.match(html, /data-session-role="helper" data-depth="2"/)
+  assert.equal((html.match(/data-session-role="helper"/g) ?? []).length, 4)
+  assert.ok(html.includes('style="padding-inline-start:10px"'))
+  assert.ok(html.includes('style="padding-inline-start:20px"'))
+  assert.ok(html.includes('class="treeHelperRow"'))
+  assert.ok(html.includes('Developer'))
+  assert.ok(html.includes(en['console.helper']))
+  assert.ok(html.includes('0/1'))
+  assert.ok(html.includes(en['console.helperCount'].replace('{count}', '2')))
+})
+
+test('console session tree collapses helper groups and whole members without losing rows', () => {
+  const live = team('A', 'collapse', { name: 'Collapse crew' })
+  const row = { key: teamRecordKey(live), team: live, historic: false }
+  const tree = treeFor(row, [
+    { id: 'member-1', parentId: 'captain', origin: 'subagent', displayTitle: 'Developer session' },
+    { id: 'helper-1', parentId: 'member-1', origin: 'subagent', displayTitle: 'Research helper' },
+  ])
+  const render = () => renderToStaticMarkup(React.createElement(SessionTree, {
+    trees: [tree], selectedKey: row.key, onSelect() {}, onOpen() {}, t,
+  }))
+
+  sessionTreeCollapse.reset()
+  const expanded = render()
+  assert.ok(expanded.includes('Research helper'))
+  assert.match(expanded, /data-console-session-toggle="member-1"/)
+
+  // Member-level collapse hides helpers but keeps the member row.
+  sessionTreeCollapse.toggle(consoleTreeMemberKey(row, 'member-1'))
+  const memberCollapsed = render()
+  assert.ok(!memberCollapsed.includes('Research helper'))
+  assert.ok(memberCollapsed.includes('Developer'))
+  assert.match(memberCollapsed, /aria-expanded="false"/)
+
+  // Team-level collapse hides the member group, and re-expanding restores it.
+  sessionTreeCollapse.toggle(consoleTreeTeamKey(row))
+  sessionTreeCollapse.toggle(consoleTreeMemberKey(row, 'member-1'))
+  const teamCollapsed = render()
+  assert.ok(!teamCollapsed.includes('Developer'))
+  assert.ok(teamCollapsed.includes('Collapse crew'))
+  assert.match(teamCollapsed, /data-console-team-toggle=/)
+
+  sessionTreeCollapse.reset()
+  assert.ok(render().includes('Research helper'))
+})
+
+test('console session tree distinguishes blank sessions from archived ones', () => {
+  const live = team('A', 'disabled', {
+    name: 'Disabled crew',
+    members: [
+      {
+        id: 'member-1', name: 'Developer', role: 'engineer', activity: 'working',
+        progress: 0, done: 0, total: 1, currentTask: 't1', unread: 0, status: 'working',
+      },
+      {
+        id: '', name: 'Archived member', role: 'reviewer', activity: 'idle',
+        progress: 0, done: 0, total: 0, currentTask: '', unread: 0, status: 'idle',
+      },
+    ],
+  })
+  const row = { key: teamRecordKey(live), team: live, historic: false }
+  const tree = treeFor(row, [
+    { id: 'member-1', parentId: 'captain', origin: 'subagent', displayTitle: 'Developer session' },
+    { id: 'helper-blank', parentId: 'member-1', origin: 'subagent', displayTitle: 'Blank helper', blank: true },
+  ])
+  const html = renderToStaticMarkup(React.createElement(SessionTree, {
+    trees: [tree], selectedKey: row.key, onSelect() {}, onOpen() {}, t,
+  }))
+  const blankCopy = en['console.sessionBlank']
+  const archivedCopy = en['console.sessionUnavailable']
+  assert.notEqual(blankCopy, archivedCopy)
+  assert.match(html, /data-session-id="helper-blank"[^>]*disabled=""/)
+  // The blank helper's tooltip must name the blank reason, not "archived".
+  assert.match(html, new RegExp(`data-session-id="helper-blank"[^>]*title="${blankCopy}"`))
+  assert.match(html, new RegExp(`data-session-id=""[^>]*title="${archivedCopy}"`))
+  assert.ok(html.includes(`title="${blankCopy}"`))
+  assert.ok(html.includes(`title="${archivedCopy}"`))
+  assert.ok(html.includes(blankCopy))
+  assert.ok(html.includes(archivedCopy))
 })

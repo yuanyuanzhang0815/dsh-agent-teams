@@ -8,8 +8,9 @@ import { pathToFileURL } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import { SystemPrompt, renderPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { installTeamCapabilities, TEAM_MEMBER_PROMPT } from '../lib/capabilities.js'
-import { TEAM_TOOL_NAMES, MEMBER_TOOL_NAMES } from '../lib/tool-names.js'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import { installTeamCapabilities, TEAM_HELPER_PROMPT, TEAM_MEMBER_PROMPT } from '../lib/capabilities.js'
+import { MEMBER_DELEGATE_TOOL_NAME, TEAM_TOOL_NAMES, MEMBER_TOOL_NAMES } from '../lib/tool-names.js'
 import { usageSectionText } from '../lib/index.js'
 import { formatProfilesForPrompt } from '../lib/profiles.js'
 import { registerAgentTeamsTools } from '../lib/tools.js'
@@ -73,7 +74,7 @@ test('stable tool presentation uses real scoped registry and prompt assembly', a
   const business = host.plugin({ inject: ['tools'], apply(ctx) {
     owned = ctx
     for (const definition of definitions) ctx.tools.register(definition)
-    ctx.provide('agents', { list: () => agents })
+    ctx.provide('agents', { list: () => agents, get: id => agents.find(agent => agent.id === id) })
   } })
   await business.await()
   const createAgent = (id, parentSession, events = []) => {
@@ -228,9 +229,13 @@ test('stable tool presentation uses real scoped registry and prompt assembly', a
     await t.test('HMR removes old masks and restores persisted participants in existing scopes', async () => {
       await fiber.dispose()
       assert.equal(host.tools.get('agent_teams_open', b), undefined)
-      assert.equal((await names(b)).length, 14)
+      // Disposal removes the masks: every registered tool surfaces again,
+      // including the member-private delegation tool this plugin adds.
+      assert.deepEqual((await names(b)).sort(), [...TEAM_TOOL_NAMES, MEMBER_DELEGATE_TOOL_NAME].sort())
       assert.doesNotMatch(renderPrompt(await assemble(b)), /AgentTeams captain protocol/)
-      fiber = host.plugin(plugin)
+      // A real reload mounts a *new* plugin object; reusing the identical one
+      // is deduped by the host, which would silently skip the re-attach below.
+      fiber = host.plugin({ inject: plugin.inject, apply: ctx => plugin.apply(ctx) })
       await fiber.await()
       assert.equal((await names(a)).length, 14)
       assert.deepEqual(await names(b), captainNames)
@@ -293,6 +298,89 @@ test('stable tool presentation uses real scoped registry and prompt assembly', a
     await fiber.dispose()
     for (const scope of scopes.reverse()) await scope.dispose()
     await business.dispose(); await tools.dispose(); await worker.dispose(); await prompt.dispose()
+    await rm(workspace, { recursive: true, force: true })
+  }
+})
+
+test('native nesting cannot escape the member exposure', async t => {
+  // #H1: with memberMaxDepth > 0 a member still used to keep the host's own
+  // `subagent` surface, so it could spawn unbudgeted children that carried no
+  // helper label and were therefore treated as ordinary sessions (captain
+  // prompt + every team tool). This host registers the real nesting names so
+  // the deny list is actually applied instead of being filtered as unknown.
+  const workspace = await mkdtemp(join(tmpdir(), 'agent-teams-native-'))
+  const host = new Context()
+  const prompt = host.plugin(SystemPrompt, { includeHarnessIdentity: false })
+  await prompt.await()
+  const tools = host.plugin(ToolRuntime, { mode: 'native' })
+  await tools.await()
+  const agents = []
+  const scopes = []
+  let owned
+  const natives = host.plugin({ inject: ['tools'], apply(ctx) {
+    owned = ctx
+    for (const name of ['read', 'subagent', 'subagent_fork', 'send_message']) {
+      ctx.tools.register(defineTool({
+        name,
+        description: `${name} fixture`,
+        parameters: {},
+        output: { schema: { type: 'string' }, render: value => [{ type: 'text', text: String(value) }] },
+        async execute() { return name },
+      }))
+    }
+    ctx.provide('agents', { list: () => agents, get: id => agents.find(agent => agent.id === id) })
+  } })
+  await natives.await()
+  const createAgent = (id, parentSession, events = []) => {
+    events = events.map((event, seq) => ({ ...event, seq }))
+    const agent = { id, status: 'idle', session: { header: { cwd: workspace, parentSession, seedLength: 0 }, events,
+      inheritedEventCount: 0, get seq() { return events.length },
+      snapshotEvents: () => events.slice(), eventAt: seq => events[seq],
+      append(type, data) { const event = { seq: events.length, type, data }; events.push(event); return event },
+    } }
+    const scope = createScope(owned, agent)
+    agent.ctx = scope.ctx
+    agents.push(agent)
+    scopes.push(scope)
+    return agent
+  }
+  const captain = createAgent('captain-native')
+  const pending = new Set()
+  const fiber = host.plugin({ inject: ['tools', 'systemPrompt', 'agents'], apply(ctx) {
+    installTeamCapabilities(ctx, {
+      stateDir: '.agent-teams',
+      isPendingMember: agent => pending.has(agent.id),
+      memberMaxDepth: 2,
+      captainPrompt: () => 'CAPTAIN PROMPT',
+    })
+  } })
+  await fiber.await()
+  const assemble = agent => host.systemPrompt.assemble({ agent, scope: agent })
+  const names = async agent => (await assemble(agent)).tools.map(tool => tool.name).sort()
+  try {
+    // The captain keeps the native nesting surfaces.
+    for (const name of ['subagent', 'subagent_fork', 'send_message', 'read']) {
+      assert.ok((await names(captain)).includes(name), `captain keeps ${name}`)
+    }
+    pending.add('member-native')
+    const member = createAgent('member-native', captain.id)
+    host.emit('agent/session-start', { agent: member, source: 'startup' })
+    pending.delete('member-native')
+    // Even with delegation enabled a member never gets the host's own nesting
+    // tools: delegation must go through the budgeted agent_teams_delegate.
+    assert.deepEqual(await names(member), ['read'], 'a member keeps execution tools only')
+    assert.equal(renderPrompt(await assemble(member)), TEAM_MEMBER_PROMPT)
+    // A child the member started itself (native subagent, no helper label) is a
+    // helper by lineage: execution tools and the helper prompt, never the
+    // captain prompt with every team tool.
+    const anonymous = createAgent('anonymous-child', member.id)
+    host.emit('agent/session-start', { agent: anonymous, source: 'startup' })
+    assert.deepEqual(await names(anonymous), ['read'], 'an unlabelled descendant of a member is a helper')
+    assert.equal(renderPrompt(await assemble(anonymous)), TEAM_HELPER_PROMPT)
+  } finally {
+    await fiber.dispose()
+    for (const scope of scopes.reverse()) await scope.dispose()
+    await natives.dispose(); await tools.dispose(); await prompt.dispose()
     await rm(workspace, { recursive: true, force: true })
   }
 })

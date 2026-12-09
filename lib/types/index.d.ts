@@ -62,6 +62,18 @@ export interface Config {
      * least 2 as well.
      */
     memberMaxDepth?: number;
+    /**
+     * Concurrent private helpers one member may hold (default `2`). Helpers are
+     * a member's own subcontract: they are never team members, never appear in
+     * the roster, and hold no `agent_teams_*` tools.
+     */
+    memberMaxHelpers?: number;
+    /**
+     * Concurrent private helpers the whole team may hold (default `8`). A
+     * delegation request over any cap returns a structured refusal instead of
+     * failing the member's turn.
+     */
+    teamMaxHelpers?: number;
     /** Team size cap in members (default `8`). */
     maxMembers?: number;
     /** Named multi-role team profiles. */
@@ -84,36 +96,6 @@ export interface Config {
      * Disable to keep the natural-language trigger as the only entry point.
      */
     slashCommand?: boolean;
-    /**
-     * Default member execution backend. `dsh` (default) keeps ordinary
-     * continuable subagent members. `loom` gives every member a DSH bridge
-     * session that forwards each message to a persistent local `loom` CLI
-     * session through `loom_exec`. A team may also opt in on its own via
-     * `team.memberBackend` while this default stays `dsh`.
-     */
-    memberBackend?: 'dsh' | 'loom';
-    /**
-     * Loom backend settings. Only used by teams running on `loom`; a team's own
-     * `loom` block overrides these per team.
-     */
-    loom?: {
-        /** `loom` executable path or PATH name (default `loom`). */
-        executable?: string;
-        /** Loom model hint (`--model`); missing keeps the ADE's own route. */
-        model?: string;
-        /**
-         * `--permission-mode` (default `bypassPermissions`). Member turns run
-         * unattended, so a mode that waits for approval would stall the turn; that
-         * also means a Loom member may execute any command the operator's account
-         * can run without a prompt. Set `default` or `acceptEdits` to require
-         * approvals.
-         */
-        permissionMode?: 'default' | 'acceptEdits' | 'bypassPermissions';
-        /** Per-turn wall-clock budget in milliseconds (default 30 minutes). */
-        turnTimeoutMs?: number;
-        /** Result text cap returned to the bridge model (default 60000 chars). */
-        maxResultChars?: number;
-    };
 }
 export declare const Config: z<Config>;
 /** The model-facing usage policy: when and how to drive AgentTeams. */
