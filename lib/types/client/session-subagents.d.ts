@@ -23,6 +23,10 @@ export interface SidebarSubagentSessionRow {
     readonly title?: string;
     readonly displayTitle?: string;
     readonly running?: boolean;
+    /** Listed before its first prompt; opening it shows the empty home view. */
+    readonly blank?: boolean;
+    /** Archived rows have no transcript to open. */
+    readonly archived?: boolean;
 }
 /** One parent's projection slice; absent until the host loads it. */
 export interface SidebarSubagentProjection {
@@ -43,6 +47,8 @@ export interface SidebarSubagentRow {
     readonly title: string;
     readonly running: boolean;
     readonly mode: SidebarSubagentCatalogEntry['mode'];
+    /** Whether the hover card may open this child's transcript. */
+    readonly available: boolean;
 }
 /** Children of one parent, sliced for the hover card. */
 export interface SidebarSubagentListing {

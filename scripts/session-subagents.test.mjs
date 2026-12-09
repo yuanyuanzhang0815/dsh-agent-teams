@@ -70,3 +70,26 @@ test('a limit of zero still reports totals', () => {
   assert.equal(listing.rows.length, 0)
   assert.equal(listing.omitted, 1)
 })
+
+test('children without a listed row are not openable', () => {
+  const listing = sidebarSubagentListing(list({
+    catalog: [{ id: 'gone', mode: 'one-shot', label: 'gone' }],
+  }), 'parent')
+  assert.equal(listing.rows[0].available, false)
+})
+
+test('archived children are not openable', () => {
+  const listing = sidebarSubagentListing(list({
+    catalog: [{ id: 'old', mode: 'continuable', label: 'old' }],
+    byId: { old: { archived: true, title: 'Old child' } },
+  }), 'parent')
+  assert.equal(listing.rows[0].available, false)
+})
+
+test('listed live children stay openable', () => {
+  const listing = sidebarSubagentListing(list({
+    catalog: [{ id: 'live', mode: 'continuable', label: 'live' }],
+    byId: { live: { title: 'Live child' } },
+  }), 'parent')
+  assert.equal(listing.rows[0].available, true)
+})

@@ -27,6 +27,10 @@ export interface SidebarSubagentSessionRow {
   readonly title?: string
   readonly displayTitle?: string
   readonly running?: boolean
+  /** Listed before its first prompt; opening it shows the empty home view. */
+  readonly blank?: boolean
+  /** Archived rows have no transcript to open. */
+  readonly archived?: boolean
 }
 
 /** One parent's projection slice; absent until the host loads it. */
@@ -50,6 +54,8 @@ export interface SidebarSubagentRow {
   readonly title: string
   readonly running: boolean
   readonly mode: SidebarSubagentCatalogEntry['mode']
+  /** Whether the hover card may open this child's transcript. */
+  readonly available: boolean
 }
 
 /** Children of one parent, sliced for the hover card. */
@@ -108,6 +114,10 @@ export function sidebarSubagentListing(
         title: childTitle(list, entry),
         running: childRunning,
         mode: entry.mode,
+        // Open only children the list still knows about and has not archived;
+        // opening an absent or archived child would drop the reader onto an
+        // empty home view and look like the conversation vanished.
+        available: row !== undefined && row.archived !== true,
       })
     }
   }

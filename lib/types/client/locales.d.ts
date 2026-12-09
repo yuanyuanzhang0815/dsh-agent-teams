@@ -262,6 +262,7 @@ export declare const zh: {
     'row.subagentCount': string;
     'row.subagentRunning': string;
     'row.subagentMore': string;
+    'row.subagentUnavailable': string;
 };
 /** AgentTeams namespace key union. */
 export type AgentTeamsLocaleKey = keyof typeof zh;
@@ -526,6 +527,7 @@ export declare const en: {
     'row.subagentCount': string;
     'row.subagentRunning': string;
     'row.subagentMore': string;
+    'row.subagentUnavailable': string;
 };
 /** Translation function consumed by pure view helpers. */
 export type AgentTeamsTranslate = (key: AgentTeamsLocaleKey, params?: Record<string, unknown>) => string;

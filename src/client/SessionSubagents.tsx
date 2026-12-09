@@ -90,7 +90,10 @@ export function SessionSubagentBadge({ sessionId, t }: SessionSubagentBadgeProps
       title={label}
       aria-label={label}
     >
-      <span className={css.glyph} aria-hidden="true">↳</span>
+      <svg className={css.glyph} viewBox="0 0 12 12" width="10" height="10" aria-hidden="true">
+        <path d="M3 1.6v3.3a2.1 2.1 0 0 0 2.1 2.1h4.1" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
+        <path d="M7.5 5 9.4 6.9 7.5 8.8" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
       {listing.total}
     </span>
   )
@@ -119,9 +122,11 @@ export function SessionSubagentHover({ sessionId, t }: SessionSubagentHoverProps
           key={row.id}
           type="button"
           className={css.child}
+          disabled={!row.available}
           {...(row.running ? { 'data-running': '' } : {})}
-          title={row.title}
-          onClick={() => { if (openChild !== undefined) openChild(sessionId, row.id) }}
+          {...(row.available ? {} : { 'data-unavailable': '' })}
+          title={row.available ? row.title : t('row.subagentUnavailable')}
+          onClick={() => { if (row.available && openChild !== undefined) openChild(sessionId, row.id) }}
         >
           <i className={css.dot} aria-hidden="true" />
           <span className={css.childTitle}>{row.title}</span>

@@ -265,6 +265,7 @@ export const zh = {
   'row.subagentCount': '{count} 个子会话',
   'row.subagentRunning': '{running} 个运行中 · 共 {count} 个子会话',
   'row.subagentMore': '还有 {count} 个',
+  'row.subagentUnavailable': '该子会话已归档或不可打开',
 } satisfies Record<string, string>
 
 /** AgentTeams namespace key union. */
@@ -532,6 +533,7 @@ export const en = {
   'row.subagentCount': '{count} subagent sessions',
   'row.subagentRunning': '{running} running · {count} total',
   'row.subagentMore': '{count} more',
+  'row.subagentUnavailable': 'This subagent session is archived or unavailable',
 } satisfies Record<AgentTeamsLocaleKey, string>
 
 /** Translation function consumed by pure view helpers. */
