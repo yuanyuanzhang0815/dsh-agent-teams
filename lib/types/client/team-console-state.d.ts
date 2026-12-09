@@ -60,6 +60,8 @@ export interface ConsoleSessionSummary {
     readonly displayTitle?: string;
     readonly running?: boolean;
     readonly origin?: 'subagent';
+    /** Working directory of the session; helpers must share the team's cwd. */
+    readonly cwd?: string;
     readonly updatedAt?: number;
     /** A blank subagent has no persisted transcript and cannot be opened. */
     readonly blank?: boolean;
@@ -103,15 +105,27 @@ export declare function consoleTreeTeamKey(row: ConsoleTeamRow): string;
 /** Collapse-store key of one member/helper row (and its helper subtree). */
 export declare function consoleTreeMemberKey(row: ConsoleTeamRow, sessionId: string): string;
 /**
+ * Project raw session-list rows into the minimal console shape. Every field the
+ * tree builder needs must be copied explicitly: the host session row carries
+ * `cwd`, and dropping it here silently disables the cwd attribution gate.
+ */
+export declare function toConsoleSessionSummaries(sessions: Iterable<ConsoleSessionSummary>): readonly ConsoleSessionSummary[];
+/**
  * Sessions that belong to one team: rows whose lineage reaches the captain or
  * a roster member, direct children of either (the parent row itself may have
  * been evicted), and subagent rows whose parent row is gone ("ghost parent").
  * Ghost rows cannot be attributed by lineage, so they are kept and later
- * promoted to the captain layer instead of being silently dropped. Rows that
- * resolve to an unrelated root stay out, so ad-hoc and other-team subagents
- * never leak into this tree.
+ * promoted to the captain layer instead of being silently dropped.
+ *
+ * Cross-workspace protection: the session list is global, so a subagent from
+ * another cwd must never be adopted as a helper. Lineage wins first: a session
+ * whose parent chain reaches the captain or a roster member is authoritative
+ * and needs no cwd (host catalog rows often omit it). Only unresolved
+ * ghost/cycle helpers are gated by cwd, must have been updated at or after team
+ * creation, and a shared `claimed` set keeps one ghost from entering several
+ * trees.
  */
-export declare function collectTeamSessions(row: ConsoleTeamRow, sessions: readonly ConsoleSessionSummary[]): readonly ConsoleSessionSummary[];
+export declare function collectTeamSessions(row: ConsoleTeamRow, sessions: readonly ConsoleSessionSummary[], claimed?: Set<string>): readonly ConsoleSessionSummary[];
 /**
  * Build one team's layered tree: captain → member → helper. Membership comes
  * from the team snapshot, helpers from the real session parent links. Nodes
@@ -119,6 +133,12 @@ export declare function collectTeamSessions(row: ConsoleTeamRow, sessions: reado
  * subagent) are promoted to the captain row instead of being dropped.
  */
 export declare function buildConsoleTree(row: ConsoleTeamRow, sessions: readonly ConsoleSessionSummary[]): ConsoleTeamTree;
+/**
+ * Build every visible tree with one shared claim set, in display order. A
+ * ghost/cycle helper cannot prove which team it belongs to, so the first team
+ * that accepts it owns it; later teams must not duplicate the same row.
+ */
+export declare function buildConsoleTrees(rows: readonly ConsoleTeamRow[], sessions: readonly ConsoleSessionSummary[]): readonly ConsoleTeamTree[];
 /** Partial response applied by the console poller. */
 export interface ConsoleSnapshotUpdate {
     readonly live?: readonly ActivityTeam[];

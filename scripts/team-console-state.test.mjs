@@ -6,10 +6,12 @@ import {
   CONSOLE_IDLE_POLL_MS,
   buildConsoleRows,
   buildConsoleTree,
+  buildConsoleTrees,
   collectTeamSessions,
   createTeamConsoleState,
   startConsolePolling,
   teamRecordKey,
+  toConsoleSessionSummaries,
 } from '../lib/client/team-console-state.js'
 
 function team(workspace, teamId, overrides = {}) {
@@ -382,13 +384,13 @@ test('console tree nests helpers under members by real session parent links', ()
 })
 
 test('console tree keeps ghost-parent helpers and promotes them through collection', () => {
-  const live = team('A', 'orphans', { members: [member('member-a', 'Alice')] })
+  const live = team('A', 'orphans', { createdAt: 10_000, members: [member('member-a', 'Alice')] })
   const row = { key: teamRecordKey(live), team: live, historic: false }
   const sessions = [
-    { id: 'captain', running: true },
+    { id: 'captain', cwd: '/work/app', running: true },
     { id: 'member-a', parentId: 'captain', origin: 'subagent', displayTitle: 'Alice session' },
     { id: 'helper-1', parentId: 'member-a', origin: 'subagent', displayTitle: 'Kept helper' },
-    { id: 'orphan-1', parentId: 'ghost-member', origin: 'subagent', displayTitle: 'Orphan helper' },
+    { id: 'orphan-1', parentId: 'ghost-member', origin: 'subagent', cwd: '/work/app', displayTitle: 'Orphan helper', updatedAt: 20_000 },
   ]
   // The ghost-parent helper must reach the builder through the real
   // collection path; no hand-injected session is allowed here.
@@ -413,18 +415,148 @@ test('console tree keeps ghost-parent helpers and promotes them through collecti
 })
 
 test('console tree survives cycles without duplicates', () => {
-  const live = team('A', 'cyclic', { members: [member('member-a', 'Alice')] })
+  const live = team('A', 'cyclic', { createdAt: 10_000, members: [member('member-a', 'Alice')] })
   const row = { key: teamRecordKey(live), team: live, historic: false }
   const sessions = [
-    { id: 'captain', running: true },
-    { id: 'cycle-a', parentId: 'cycle-b', origin: 'subagent', displayTitle: 'A' },
-    { id: 'cycle-b', parentId: 'cycle-a', origin: 'subagent', displayTitle: 'B' },
+    { id: 'captain', cwd: '/work/app', running: true },
+    { id: 'cycle-a', parentId: 'cycle-b', origin: 'subagent', cwd: '/work/app', displayTitle: 'A', updatedAt: 20_000 },
+    { id: 'cycle-b', parentId: 'cycle-a', origin: 'subagent', cwd: '/work/app', displayTitle: 'B', updatedAt: 20_000 },
   ]
   const tree = buildConsoleTree(row, collectTeamSessions(row, sessions))
   const ids = collectIds(tree.captain.children)
   assert.deepEqual(ids, ['member-a', 'cycle-a', 'cycle-b'])
   assert.equal(new Set(ids).size, ids.length)
   assert.equal(tree.helperCount, 2)
+})
+
+test('console tree scopes ghost helpers to the team cwd', () => {
+  const live = team('app', 'cwd', { createdAt: 100_000, members: [member('member-a', 'Alice')] })
+  const row = { key: teamRecordKey(live), team: live, historic: false }
+  const sessions = [
+    { id: 'captain', cwd: '/work/app', running: true },
+    { id: 'member-a', parentId: 'captain', origin: 'subagent', cwd: '/work/app', updatedAt: 120_000, displayTitle: 'Alice' },
+    // Another workspace's native subagent: same global session list, different cwd.
+    { id: 'foreign', parentId: 'ghost', origin: 'subagent', cwd: '/other/project', updatedAt: 130_000, displayTitle: '你是 DSH 团队里的 teammate' },
+    { id: 'local', parentId: 'ghost', origin: 'subagent', cwd: '/work/app/', updatedAt: 130_000, displayTitle: 'Local helper' },
+  ]
+  const collected = collectTeamSessions(row, sessions)
+  assert.deepEqual(collected.map(session => session.id), ['member-a', 'local'])
+  const tree = buildConsoleTree(row, collected)
+  const ids = collectIds(tree.captain.children)
+  assert.deepEqual(ids, ['member-a', 'local'])
+  assert.equal(tree.helperCount, 1)
+  assert.ok(!ids.includes('foreign'))
+})
+
+test('console tree drops same-cwd ghost helpers older than the team', () => {
+  const live = team('app', 'aged', { createdAt: 100_000, members: [member('member-a', 'Alice')] })
+  const row = { key: teamRecordKey(live), team: live, historic: false }
+  const sessions = [
+    { id: 'captain', cwd: '/work/app', running: true },
+    { id: 'member-a', parentId: 'captain', origin: 'subagent', cwd: '/work/app', updatedAt: 120_000 },
+    { id: 'stale', parentId: 'ghost', origin: 'subagent', cwd: '/work/app', updatedAt: 30_000, displayTitle: 'Old team helper' },
+    { id: 'fresh', parentId: 'ghost', origin: 'subagent', cwd: '/work/app', updatedAt: 120_000, displayTitle: 'Fresh helper' },
+  ]
+  const collected = collectTeamSessions(row, sessions)
+  assert.deepEqual(collected.map(session => session.id), ['member-a', 'fresh'])
+})
+
+test('console trees claim each ghost helper once in display order', () => {
+  const liveA = team('app', 'a', { createdAt: 10_000, members: [member('member-a', 'Alice')] })
+  const liveB = team('app', 'b', {
+    createdAt: 10_000,
+    captainSessionId: 'captain-b',
+    members: [member('member-b', 'Bob')],
+  })
+  const rowA = { key: teamRecordKey(liveA), team: liveA, historic: false }
+  const rowB = { key: teamRecordKey(liveB), team: liveB, historic: false }
+  const sessions = [
+    { id: 'captain-a', cwd: '/work/app', running: true },
+    { id: 'captain-b', cwd: '/work/app', running: true },
+    { id: 'member-a', parentId: 'captain-a', origin: 'subagent', cwd: '/work/app', updatedAt: 20_000 },
+    { id: 'member-b', parentId: 'captain-b', origin: 'subagent', cwd: '/work/app', updatedAt: 20_000 },
+    { id: 'shared-ghost', parentId: 'gone', origin: 'subagent', cwd: '/work/app', updatedAt: 20_000, displayTitle: 'Only once' },
+  ]
+  const [treeA, treeB] = buildConsoleTrees([rowA, rowB], sessions)
+  const idsA = collectIds(treeA.captain.children)
+  const idsB = collectIds(treeB.captain.children)
+  assert.deepEqual(idsA, ['member-a', 'shared-ghost'])
+  assert.deepEqual(idsB, ['member-b'])
+  assert.equal(treeA.helperCount, 1)
+  assert.equal(treeB.helperCount, 0)
+})
+
+test('console tree falls back to a member cwd when the captain session is absent', () => {
+  const live = team('app', 'member-cwd', { createdAt: 10_000, members: [member('member-a', 'Alice')] })
+  const row = { key: teamRecordKey(live), team: live, historic: false }
+  const sessions = [
+    { id: 'member-a', parentId: 'captain', origin: 'subagent', cwd: '/work/member-app', updatedAt: 20_000 },
+    { id: 'local', parentId: 'ghost', origin: 'subagent', cwd: '/work/member-app', updatedAt: 20_000 },
+    { id: 'foreign', parentId: 'ghost', origin: 'subagent', cwd: '/other/project', updatedAt: 20_000 },
+  ]
+  const tree = buildConsoleTree(row, collectTeamSessions(row, sessions))
+  assert.deepEqual(collectIds(tree.captain.children), ['member-a', 'local'])
+})
+
+test('console session projection preserves cwd and parent links', () => {
+  // Real host session rows carry cwd on the object the console maps; dropping
+  // it in the mapper silently disables the ghost-cwd gate.
+  const raw = {
+    id: 'session-1',
+    parentId: 'session-parent',
+    parentSessionId: 'session-parent',
+    title: 'raw title',
+    displayTitle: 'Display title',
+    running: true,
+    origin: 'subagent',
+    cwd: '/work/app/',
+    updatedAt: 42,
+    blank: false,
+    retainedBy: 'somebody',
+  }
+  const [mapped] = toConsoleSessionSummaries([raw])
+  assert.equal(mapped.cwd, '/work/app/')
+  assert.equal(mapped.parentId, 'session-parent')
+  assert.equal(mapped.parentSessionId, 'session-parent')
+  assert.equal(mapped.displayTitle, 'Display title')
+  assert.equal(mapped.updatedAt, 42)
+  assert.equal(Object.hasOwn(mapped, 'retainedBy'), false)
+
+  const [dense] = toConsoleSessionSummaries([{ id: 'session-2' }])
+  assert.deepEqual(dense, { id: 'session-2' })
+})
+
+test('console tree leaves out ghosts when no session carries a cwd', () => {
+  // The workspace field is a renameable display title, so it must not decide
+  // session ownership; with no authoritative cwd, unresolved rows stay out.
+  const live = team('app', 'no-cwd', { createdAt: 10_000, members: [member('member-a', 'Alice')] })
+  const row = { key: teamRecordKey(live), team: live, historic: false }
+  const sessions = [
+    { id: 'captain', running: true },
+    { id: 'member-a', parentId: 'captain', origin: 'subagent' },
+    { id: 'local', parentId: 'ghost', origin: 'subagent', cwd: '/work/app/', updatedAt: 20_000 },
+    { id: 'foreign', parentId: 'ghost', origin: 'subagent', cwd: '/work/other', updatedAt: 20_000 },
+  ]
+  const collected = collectTeamSessions(row, sessions)
+  assert.deepEqual(collected.map(session => session.id), ['member-a'])
+})
+
+test('console tree trusts lineage before cwd for catalog helpers without cwd', () => {
+  // Host subagentCatalog rows may omit cwd; a session whose parent chain
+  // reaches a roster member still belongs to the team.
+  const live = team('app', 'lineage', { createdAt: 10_000, members: [member('member-a', 'Alice')] })
+  const row = { key: teamRecordKey(live), team: live, historic: false }
+  const sessions = [
+    { id: 'captain', cwd: '/work/app', running: true },
+    { id: 'member-a', parentId: 'captain', origin: 'subagent', updatedAt: 20_000, displayTitle: 'Alice' },
+    { id: 'helper-1', parentId: 'member-a', origin: 'subagent', displayTitle: 'Catalog helper' },
+    { id: 'foreign', parentId: 'missing-row', origin: 'subagent', cwd: '/other/project', updatedAt: 20_000 },
+  ]
+  const collected = collectTeamSessions(row, sessions)
+  assert.deepEqual(collected.map(session => session.id), ['member-a', 'helper-1'])
+  const tree = buildConsoleTree(row, collected)
+  assert.deepEqual(collectIds(tree.captain.children), ['member-a', 'helper-1'])
+  assert.equal(tree.helperCount, 1)
 })
 
 test('console tree keeps multiple teams independent and preserves roster-only members', () => {

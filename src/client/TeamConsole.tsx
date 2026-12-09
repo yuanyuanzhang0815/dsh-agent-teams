@@ -4,11 +4,7 @@ import { useEffect, useState, useSyncExternalStore } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { ConsoleReturnTarget, ConsoleReturnTargetStore } from './session-navigation.ts'
-import type {
-  ConsoleSessionStore,
-  ConsoleSessionSummary,
-  TeamConsoleStore,
-} from './team-console-state.ts'
+import type { ConsoleSessionStore, TeamConsoleStore } from './team-console-state.ts'
 import type { AgentTeamsTranslate } from './locales.ts'
 import { TeamSection } from './ActivityPanel.tsx'
 import { WorkspaceFilter, consoleWorkspaceLabel } from './TeamList.tsx'
@@ -16,9 +12,9 @@ import { SessionTree } from './SessionTree.tsx'
 import { IconPanelLeftOutline16, IconWarningOutline16 } from './icons.tsx'
 import { LEAD_ART } from './artwork.ts'
 import {
-  buildConsoleTree,
-  collectTeamSessions,
+  buildConsoleTrees,
   startConsolePolling,
+  toConsoleSessionSummaries,
 } from './team-console-state.ts'
 import css from './TeamConsole.module.css'
 
@@ -105,17 +101,8 @@ export function TeamConsole({ state, sessions, openMember, navigation, usePanelI
     ? snapshot.rows
     : snapshot.rows.filter((row) => row.team.workspace === snapshot.workspaceFilter)
   const selected = visibleRows.find((row) => row.key === snapshot.selectedKey)
-  const sessionRows: readonly ConsoleSessionSummary[] = Object.values(sessionSnapshot.byId).map((session) => ({
-    id: session.id,
-    parentId: session.parentId,
-    title: session.title,
-    displayTitle: session.displayTitle,
-    running: session.running,
-    origin: session.origin,
-    updatedAt: session.updatedAt,
-    blank: session.blank,
-  }))
-  const trees = visibleRows.map((row) => buildConsoleTree(row, collectTeamSessions(row, sessionRows)))
+  const sessionRows = toConsoleSessionSummaries(Object.values(sessionSnapshot.byId))
+  const trees = buildConsoleTrees(visibleRows, sessionRows)
   const statusLabel = snapshot.status === 'loading'
     ? t('console.loading')
     : snapshot.status === 'error'

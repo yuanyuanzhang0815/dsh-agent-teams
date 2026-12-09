@@ -74,6 +74,8 @@ export interface TeamActivityMessage {
 export interface TeamActivitySnapshot {
   readonly workspace: string
   readonly teamId: string
+  /** Team creation time; clients use it to reject helpers from older teams. */
+  readonly createdAt: number
   readonly name: string
   readonly description?: string
   readonly captainSessionId: string
@@ -202,6 +204,7 @@ export async function assembleTeamSnapshot(
   return {
     workspace,
     teamId: state.id,
+    createdAt: state.createdAt,
     name: state.name,
     ...state.description !== undefined ? { description: state.description } : {},
     captainSessionId: state.captainSessionId,

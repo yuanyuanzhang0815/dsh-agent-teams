@@ -53,6 +53,8 @@ export interface ActivityTeam {
   readonly workspace: string
   readonly teamId: string
   readonly name: string
+  /** Team creation time (epoch ms); console helpers use it as an age window. */
+  readonly createdAt?: number
   readonly description?: string
   readonly captainSessionId: string
   readonly phase: 'staged' | 'running'

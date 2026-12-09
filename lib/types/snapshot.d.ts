@@ -59,6 +59,8 @@ export interface TeamActivityMessage {
 export interface TeamActivitySnapshot {
     readonly workspace: string;
     readonly teamId: string;
+    /** Team creation time; clients use it to reject helpers from older teams. */
+    readonly createdAt: number;
     readonly name: string;
     readonly description?: string;
     readonly captainSessionId: string;
