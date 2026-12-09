@@ -258,6 +258,10 @@ export declare const zh: {
     'console.readOnly': string;
     'console.return': string;
     'console.returnHint': string;
+    'row.subagentTitle': string;
+    'row.subagentCount': string;
+    'row.subagentRunning': string;
+    'row.subagentMore': string;
 };
 /** AgentTeams namespace key union. */
 export type AgentTeamsLocaleKey = keyof typeof zh;
@@ -518,6 +522,10 @@ export declare const en: {
     'console.readOnly': string;
     'console.return': string;
     'console.returnHint': string;
+    'row.subagentTitle': string;
+    'row.subagentCount': string;
+    'row.subagentRunning': string;
+    'row.subagentMore': string;
 };
 /** Translation function consumed by pure view helpers. */
 export type AgentTeamsTranslate = (key: AgentTeamsLocaleKey, params?: Record<string, unknown>) => string;

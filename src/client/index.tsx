@@ -27,6 +27,7 @@ import { agentTeamsCardDefinition } from './agent-teams-card-definition.ts'
 import { ConsoleReturnButton, TeamConsole, CONSOLE_PANEL_ID, type ConsoleReturnInjected, type TeamConsoleInjected } from './TeamConsole.tsx'
 import { createTeamConsoleState } from './team-console-state.ts'
 import { createConsoleReturnTarget, openMemberFromConsole } from './session-navigation.ts'
+import { bindSessionSubagentRuntime, SessionSubagentBadge, SessionSubagentHover } from './SessionSubagents.tsx'
 import { IconTeamsConsole } from './icons.tsx'
 import {
   AGENT_TEAMS_LOCALE_NAMESPACE, en, zh, type AgentTeamsLocaleKey,
@@ -189,6 +190,23 @@ export function apply(ctx: ClientContext): void {
     })
     return [disposePanel, disposeEntry]
   })
+
+  // Per-row decorations on the native Session list. The list keeps subagent
+  // Sessions out of its rows, so a captain/member row shows its children only
+  // through these two seats: a count chip and the hover card's child list.
+  bindSessionSubagentRuntime({ list: ctx.sessions.list, openChild: openMember })
+  ctx.slots.inject('sidebar.session.row.leading', () => ctx.slots.register({
+    name: 'sidebar.session.row.leading',
+    id: 'agent-teams-subagents',
+    order: 20,
+    locale: AGENT_TEAMS_LOCALE_NAMESPACE,
+  }, SessionSubagentBadge))
+  ctx.slots.inject('sidebar.session.row.hover', () => ctx.slots.register({
+    name: 'sidebar.session.row.hover',
+    id: 'agent-teams-subagents',
+    order: 20,
+    locale: AGENT_TEAMS_LOCALE_NAMESPACE,
+  }, SessionSubagentHover))
 
   // The host command is only the slash-menu/admission surface. Its input is
   // replayed as the visible user message, so the generic result row would be

@@ -261,6 +261,10 @@ export const zh = {
   'console.readOnly': '只读视图',
   'console.return': '返回团队控制台',
   'console.returnHint': '回到进入此成员会话前的团队控制台',
+  'row.subagentTitle': '子会话',
+  'row.subagentCount': '{count} 个子会话',
+  'row.subagentRunning': '{running} 个运行中 · 共 {count} 个子会话',
+  'row.subagentMore': '还有 {count} 个',
 } satisfies Record<string, string>
 
 /** AgentTeams namespace key union. */
@@ -524,6 +528,10 @@ export const en = {
   'console.readOnly': 'Read-only view',
   'console.return': 'Back to team console',
   'console.returnHint': 'Return to the team console you opened this member from',
+  'row.subagentTitle': 'Subagent sessions',
+  'row.subagentCount': '{count} subagent sessions',
+  'row.subagentRunning': '{running} running · {count} total',
+  'row.subagentMore': '{count} more',
 } satisfies Record<AgentTeamsLocaleKey, string>
 
 /** Translation function consumed by pure view helpers. */
