@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { SubagentRuntime } from '@deepseek-ai/dsh-subagent'
-import { drainMemberChildren, guardSubagentCreation, guardSubagentDelivery, installContinuableMemberSetup, memberToolFilter, queueMemberPrompt, restrictableToolNames, findOwnSessionEvent, startMember, steerMemberPrompt } from '../lib/harness-compat.js'
+import { drainMemberChildren, guardSubagentCreation, guardSubagentDelivery, installContinuableMemberSetup, memberToolFilter, queueMemberPrompt, restrictableToolNames, findOwnSessionEvent, startMember, steerMemberPrompt, supportsContinuableMembers } from '../lib/harness-compat.js'
 import { installMemberSelectionRuntime, spawnMember } from '../lib/members.js'
 import { createTeamDir } from '../lib/state.js'
 import { CAPTAIN_TOOL_NAMES, MEMBER_DELEGATE_TOOL_NAME } from '../lib/tool-names.js'
@@ -440,6 +440,31 @@ await test('spawn explicitly passes reasoning effort, preserving persona and too
   assert.ok(received.request.toolFilter.deny.includes('send_message'), 'default members have only one parent-report channel')
   assert.ok(received.request.toolFilter.deny.includes('subagent'))
   assert.equal(member.id, 'child')
+})
+
+await test('continuable provider detection accepts DSH 0.3 providers and legacy prepareContinuable', () => {
+  assert.equal(supportsContinuableMembers({ continuable: true }), true)
+  assert.equal(supportsContinuableMembers({ prepareContinuable() {} }), true)
+  assert.equal(supportsContinuableMembers({ start() {} }), false)
+  assert.equal(supportsContinuableMembers({ continuable: false, prepareContinuable() {} }), false)
+  assert.equal(supportsContinuableMembers({ continuable: 'true' }), false)
+})
+
+await test('spawn accepts a DSH 0.3 provider declaring continuable without prepareContinuable', async () => {
+  let received
+  const ctx = { subagents: {
+    getProvider: () => ({ continuable: true }),
+    startActivation: async spec => { received = spec; return { childId: 'child-03', result: Promise.resolve() } },
+  } }
+  const captain = { id: 'captain', ctx: { tools: { view: () => ({ restrictableNames: ['send_message', 'subagent', 'skill', 'todo_write', ...CAPTAIN_TOOL_NAMES] }) } } }
+  const team = { id: 'team', name: 'Team', captainSessionId: captain.id, members: [], tasks: [], createdAt: 1, taskSeq: 0 }
+  const member = { id: '', name: 'worker', role: 'engineer', joinedAt: 1, status: 'idle' }
+  await spawnMember(ctx, { provider: 'spawn', maxDepth: 0 }, { withPending: (_p, _l, _s, run) => run() },
+    { provider: 'chosen', model: 'model', reasoningEffort: 'high' }, captain, team, member, '.agent-teams', signal)
+  assert.equal(member.id, 'child-03')
+  assert.equal(received.delivery, 'parent')
+  assert.match(member.runtimeSetup.persona, /engineer/)
+  assert.ok(member.runtimeSetup.toolFilter.deny.includes('agent_teams_create'))
 })
 
 await test('depth deny entries resolve against the host tool registry (#163, #164)', async () => {
